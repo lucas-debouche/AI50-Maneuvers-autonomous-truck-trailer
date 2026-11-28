@@ -136,6 +136,8 @@ def apply_easy_params(sim, forward: bool):
     sim.max_heading_error = np.radians(85.0)
     sim.goal_dist_tol = 1.5
     sim.goal_heading_tol = np.radians(20.0)
+    sim.dock_touch_tol = 0.12
+    sim.dock_active_half_width = 6.0
     # More time for slow manual demos (~60 m paths at 0.35 m/s need >160 s)
     sim.t_final = 360.0
     sim.num_steps = int((sim.t_final - sim.t0) / sim.dt) + 1

@@ -40,8 +40,10 @@ class TruckBackerUpperEnv(gym.Env):
         self.max_path_error = 5.0
         self.max_heading_error = np.radians(45.0)
         # Success tolerances at the dock (manual demos need realistic margins)
-        self.goal_dist_tol = 1.5           # meters
+        self.goal_dist_tol = 1.5           # meters along the dock / to qg
         self.goal_heading_tol = np.radians(20.0)  # ~20°
+        self.dock_touch_tol = 0.12         # meters: body within this of red line = touch
+        self.dock_active_half_width = 6.0  # only count touches near the dock center
 
         self.min_action = -np.radians(45.0)
         self.max_action = np.radians(45.0)
@@ -313,6 +315,81 @@ class TruckBackerUpperEnv(gym.Env):
         self.h = h
         print('Changing Trailer Geometry')
 
+    def _body_corners(self, x, y, psi, rear, front, half_width):
+        c, s = np.cos(psi), np.sin(psi)
+        corners = []
+        for lx in (rear, front):
+            for ly in (-half_width, half_width):
+                corners.append(
+                    (x + lx * c - ly * s, y + lx * s + ly * c)
+                )
+        return corners
+
+    def _vehicle_corners(self, i):
+        """Tractor + trailer rectangle corners (same extents as the pygame drawing)."""
+        corners = []
+        corners.extend(
+            self._body_corners(
+                float(self.x2[i]),
+                float(self.y2[i]),
+                float(self.psi_2[i]),
+                -float(self.trail),
+                float(self.L2),
+                float(self.H_t) * 0.5,
+            )
+        )
+        corners.extend(
+            self._body_corners(
+                float(self.x1[i]),
+                float(self.y1[i]),
+                float(self.psi_1[i]),
+                0.0,
+                float(self.L1),
+                float(self.H_c) * 0.5,
+            )
+        )
+        return corners
+
+    def _dist_point_to_dock_segment(self, px, py):
+        """Distance from point to the finite red dock segment + closest point."""
+        x0, y0 = float(self.dock_x[0]), float(self.dock_y[0])
+        x1, y1 = float(self.dock_x[-1]), float(self.dock_y[-1])
+        dx, dy = x1 - x0, y1 - y0
+        length2 = dx * dx + dy * dy
+        if length2 < 1e-12:
+            return float(np.hypot(px - x0, py - y0)), (x0, y0)
+        t = ((px - x0) * dx + (py - y0) * dy) / length2
+        t = float(np.clip(t, 0.0, 1.0))
+        cx, cy = x0 + t * dx, y0 + t * dy
+        return float(np.hypot(px - cx, py - cy)), (cx, cy)
+
+    def _dock_signed_side(self, px, py):
+        """Signed side of the dock line (>0 one side, <0 the other)."""
+        x0, y0 = float(self.dock_x[0]), float(self.dock_y[0])
+        x1, y1 = float(self.dock_x[-1]), float(self.dock_y[-1])
+        return (px - x0) * (y1 - y0) - (py - y0) * (x1 - x0)
+
+    def _vehicle_touches_dock(self, i):
+        """True if any part of the vehicle touches or crosses the red dock near qg."""
+        qg = np.asarray(self.qg[:2], dtype=float)
+        touch_tol = float(getattr(self, "dock_touch_tol", 0.12))
+        half_w = float(getattr(self, "dock_active_half_width", 6.0))
+        # Approach side from a path point before the dock
+        ref = self.track_vector[max(0, len(self.track_vector) - 100)]
+        ref_side = np.sign(self._dock_signed_side(float(ref[0]), float(ref[1])))
+        if ref_side == 0:
+            ref_side = 1.0
+        for px, py in self._vehicle_corners(i):
+            dist, closest = self._dist_point_to_dock_segment(px, py)
+            along = float(np.hypot(closest[0] - qg[0], closest[1] - qg[1]))
+            if along > half_w:
+                continue
+            side = self._dock_signed_side(px, py)
+            # On the line, or already past it relative to the approach side
+            if dist <= touch_tol or side * ref_side <= 0.0:
+                return True
+        return False
+
     def step(self, a):
         ''' '''
         done = False
@@ -355,9 +432,9 @@ class TruckBackerUpperEnv(gym.Env):
             done = True
             self.stop_reason = "out_of_bounds"
 
-        # Point that should meet the dock (red line):
-        # - reverse: trailer rear bumper (classic truck backer-upper)
-        # - forward: front of the tractor head (otherwise the cab crosses first)
+        # Leading contact used to score docking quality:
+        # - reverse: trailer rear bumper
+        # - forward: tractor nose
         if self.v1x < 0:
             t_x, t_y, _ = np.array(
                 [self.x2[self.sim_i], self.y2[self.sim_i], 1]
@@ -370,45 +447,26 @@ class TruckBackerUpperEnv(gym.Env):
             ).T + self.DCM_g(self.psi_1[self.sim_i]).dot(
                 np.array([float(self.L1), 0, 1]).T
             )
-        d_goal =  self.path_planner.distance(self.qg[0:2], 
-                                             [t_x, 
-                                              t_y])
-        psi_goal = self.path_planner.safe_minus(self.qg[2], 
-                                                self.psi_2[self.sim_i])
+        d_goal = self.path_planner.distance(self.qg[0:2], [t_x, t_y])
+        psi_goal = self.path_planner.safe_minus(self.qg[2], self.psi_2[self.sim_i])
         if d_goal < self.min_d:
             self.min_d = d_goal.copy()
             self.min_psi = psi_goal.copy()
-         
-        # Success = currently close enough + well aligned at the dock target
-        self.goal = bool(
-            d_goal <= self.goal_dist_tol
-            and abs(psi_goal) <= self.goal_heading_tol
-        )
-        if self.goal:
-            done = True
-            self.fin = True
-            self.stop_reason = "success"
 
-        # Crossing the infinite dock line only counts when already near the target.
-        # Otherwise a sideways crossing far from qg would stop the episode too early.
-        elif d_goal < 5.0 and abs(psi_goal) < np.radians(45):
-            self.goal_side = ((self.dock_y[0] - self.dock_y[-1]) * \
-                             (self.track_vector[-100, 0] - self.dock_x[0]) + \
-                             (self.dock_x[-1] - self.dock_x[0]) * \
-                             (self.track_vector[-100, 1] - self.dock_y[0])) * \
-                             ((self.dock_y[0] - self.dock_y[-1]) * \
-                             (t_x - self.dock_x[0]) + \
-                             (self.dock_x[-1] - self.dock_x[0]) * \
-                             (t_y - self.dock_y[0]))
-            near_dock = d_goal <= max(2.0, 2.0 * self.goal_dist_tol)
-            if (
-                self.goal_side < 0
-                and self.t[self.sim_i] > 5.0
-                and near_dock
-            ):
-                self.fin = True
-                done = True
-                self.stop_reason = "dock_miss"       
+        # End as soon as ANY part of the vehicle touches the red dock line
+        if self.t[self.sim_i] > 5.0 and self._vehicle_touches_dock(self.sim_i):
+            self.fin = True
+            done = True
+            corners = self._vehicle_corners(self.sim_i)
+            d_closest = min(
+                self.path_planner.distance(self.qg[0:2], [cx, cy])
+                for cx, cy in corners
+            )
+            self.goal = bool(
+                min(float(d_goal), float(d_closest)) <= self.goal_dist_tol
+                and abs(psi_goal) <= self.goal_heading_tol
+            )
+            self.stop_reason = "success" if self.goal else "dock_miss"       
         
         self.s = self.get_error(self.sim_i)
          
