@@ -63,7 +63,7 @@ OBS_NAMES = [
 COURSES = [
     ("1 Straight line", [28.0, 0.0, 180.0], [-28.0, 0.0, 180.0]),
     ("2 Circular", [28.0, -20.0, 180.0], [2.0, 22.0, 90.0]),
-    ("3 S-shaped", [28.0, -8.0, 180.0], [-28.0, 8.0, 180.0]),
+    ("3 S-shaped", [28.0, -8.0, 180.0], [-29.0, 8.0, 180.0]),
 ]
 
 
@@ -153,6 +153,87 @@ def load_course(backend, course_idx: int, forward: bool):
     return name
 
 
+S_LEADIN_M = 10.0  # short straight before S-curve only (keeps tractor inside bounds)
+
+
+def prepend_s_leadin(sim, length: float = S_LEADIN_M):
+    """Prefix a straight segment before track start (S-course only)."""
+    track = np.asarray(sim.track_vector, dtype=float)
+    if len(track) < 2 or length <= 0:
+        return
+    p0, p1 = track[0], track[1]
+    dxy = p1[:2] - p0[:2]
+    seg = float(np.hypot(dxy[0], dxy[1]))
+    if seg < 1e-6:
+        return
+    direction = dxy / seg  # geometric path direction (works F and R)
+    step = seg
+    n = max(1, int(round(length / step)))
+    psi = float(p0[3])
+    lead = np.zeros((n, 5), dtype=float)
+    for i in range(n):
+        # points before p0, going toward the S
+        k = n - i
+        lead[i, 0] = p0[0] - direction[0] * k * step
+        lead[i, 1] = p0[1] - direction[1] * k * step
+        lead[i, 2] = 0.0  # straight
+        lead[i, 3] = psi
+    new_track = np.vstack([lead, track])
+    new_track[0, 4] = 0.0
+    for i in range(1, len(new_track)):
+        new_track[i, 4] = new_track[i - 1, 4] + float(
+            np.hypot(
+                new_track[i, 0] - new_track[i - 1, 0],
+                new_track[i, 1] - new_track[i - 1, 1],
+            )
+        )
+    sim.track_vector = new_track
+
+    # Respawn truck at the new start
+    psi_2 = float(new_track[0, 3])
+    psi_1 = psi_2
+    x2, y2 = float(new_track[0, 0]), float(new_track[0, 1])
+    x1 = x2 + sim.L2 * np.cos(psi_2) + sim.h * np.cos(psi_1)
+    y1 = y2 + sim.L2 * np.sin(psi_2) + sim.h * np.sin(psi_1)
+    sim.sim_i = 1
+    sim.last_index = 0
+    sim.last_c_index = 0
+    sim.t[0] = sim.t0
+    sim.psi_1[0], sim.psi_2[0] = psi_1, psi_2
+    sim.x1[0], sim.y1[0] = x1, y1
+    sim.x2[0], sim.y2[0] = x2, y2
+    sim.solver.set_initial_value([psi_1, psi_2, x1, y1, x2, y2], sim.t0)
+    sim.s = sim.get_error(0)
+
+
+def start_course(env, backend, course_idx: int, forward: bool):
+    """Load course, reset, and (S only) add a short straight lead-in."""
+    name = load_course(backend, course_idx, forward)
+    obs, info = env.reset()
+    if course_idx == 2:  # 3 S-shaped only
+        prepend_s_leadin(backend.sim)
+        sim = backend.sim
+        snap = backend._snapshot(
+            np.asarray(sim.s, dtype=np.float32),
+            {
+                "goal": False,
+                "jackknife": False,
+                "out_of_bounds": False,
+                "times_up": False,
+                "fin": False,
+                "min_d": sim.min_d,
+                "min_psi": sim.min_psi,
+                "dist_too_large": False,
+                "angle_too_large": False,
+                "stop_reason": "",
+                "t": float(sim.t0),
+            },
+        )
+        obs = env.mdp.observation(snap)
+        info = env.mdp.info(snap)
+    return name, obs, info
+
+
 def obs_to_dict(obs, prefix: str) -> dict:
     obs = np.asarray(obs, dtype=np.float32).reshape(-1)
     if obs.shape[0] != len(OBS_NAMES):
@@ -239,8 +320,7 @@ def main():
 
     course_idx = 0
     forward = True
-    course_name = load_course(backend, course_idx, forward)
-    obs, info = env.reset()
+    course_name, obs, info = start_course(env, backend, course_idx, forward)
     steer = 0.0
     total_reward = 0.0
     running = True
@@ -302,8 +382,9 @@ def main():
                     print("Recording in progress: finish with V or discard with X.")
 
                 elif event.key == pygame.K_r:
-                    course_name = load_course(backend, course_idx, forward)
-                    obs, info = env.reset()
+                    course_name, obs, info = start_course(
+                        env, backend, course_idx, forward
+                    )
                     steer = 0.0
                     total_reward = 0.0
                     done = False
@@ -311,8 +392,9 @@ def main():
 
                 elif event.key == pygame.K_f:
                     forward = not forward
-                    course_name = load_course(backend, course_idx, forward)
-                    obs, info = env.reset()
+                    course_name, obs, info = start_course(
+                        env, backend, course_idx, forward
+                    )
                     steer = 0.0
                     total_reward = 0.0
                     done = False
@@ -320,8 +402,9 @@ def main():
 
                 elif event.key in (pygame.K_1, pygame.K_KP1):
                     course_idx = 0
-                    course_name = load_course(backend, course_idx, forward)
-                    obs, info = env.reset()
+                    course_name, obs, info = start_course(
+                        env, backend, course_idx, forward
+                    )
                     steer = 0.0
                     total_reward = 0.0
                     done = False
@@ -329,8 +412,9 @@ def main():
 
                 elif event.key in (pygame.K_2, pygame.K_KP2):
                     course_idx = 1
-                    course_name = load_course(backend, course_idx, forward)
-                    obs, info = env.reset()
+                    course_name, obs, info = start_course(
+                        env, backend, course_idx, forward
+                    )
                     steer = 0.0
                     total_reward = 0.0
                     done = False
@@ -338,8 +422,9 @@ def main():
 
                 elif event.key in (pygame.K_3, pygame.K_KP3):
                     course_idx = 2
-                    course_name = load_course(backend, course_idx, forward)
-                    obs, info = env.reset()
+                    course_name, obs, info = start_course(
+                        env, backend, course_idx, forward
+                    )
                     steer = 0.0
                     total_reward = 0.0
                     done = False
@@ -432,13 +517,15 @@ def main():
 
         hitch = math.degrees(((psi1 - psi2 + math.pi) % (2 * math.pi)) - math.pi)
         dir_txt = "FORWARD" if forward else "REVERSE"
+        dock_now = float(getattr(sim, "dock_dist", getattr(sim, "min_d", float("nan"))))
         min_d = float(getattr(sim, "min_d", float("nan")))
         min_psi_deg = math.degrees(float(getattr(sim, "min_psi", 0.0)))
         lines = [
             f"{course_name} | {dir_txt} | reward {total_reward:7.1f}",
             f"steer {math.degrees(steer):+5.1f} deg | hitch {hitch:+5.1f} deg | done={done}",
-            f"best dock: dist {min_d:.2f} m | angle {min_psi_deg:+.1f} deg "
-            f"(need <= {sim.goal_dist_tol:.2f} m / {math.degrees(sim.goal_heading_tol):.0f} deg)",
+            f"hitbox→dock now {dock_now:.2f} m (best {min_d:.2f}) | angle {min_psi_deg:+.1f} deg "
+            f"(touch <= {sim.dock_touch_tol:.2f} m | goal <= {sim.goal_dist_tol:.2f} m / "
+            f"{math.degrees(sim.goal_heading_tol):.0f} deg)",
             "1/2/3 tracks | arrows steer | R reset | F fwd/rev | Q quit",
             "E start recording | V validate (goal only) | X abandon",
         ]

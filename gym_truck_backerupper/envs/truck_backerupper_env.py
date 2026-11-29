@@ -19,10 +19,10 @@ class TruckBackerUpperEnv(gym.Env):
     def __init__(self, render_mode=None):
         ''' '''
         self.render_mode = render_mode
-        self.min_x = -40.0
-        self.min_y = -40.0
-        self.max_x = 40.0
-        self.max_y = 40.0
+        self.min_x = -50.0
+        self.min_y = -50.0
+        self.max_x = 50.0
+        self.max_y = 50.0
 
         self.min_psi_1 = np.radians(0.0)
         self.min_psi_2 = np.radians(0.0)
@@ -145,6 +145,7 @@ class TruckBackerUpperEnv(gym.Env):
         self.times_up = False
         self.stop_reason = ""
         self.min_d = self.max_x - self.min_x
+        self.dock_dist = self.min_d
         self.min_psi = self.max_psi_1.copy()
 
         if self.manual_track == False: 
@@ -370,23 +371,19 @@ class TruckBackerUpperEnv(gym.Env):
         return (px - x0) * (y1 - y0) - (py - y0) * (x1 - x0)
 
     def _vehicle_touches_dock(self, i):
-        """True if any part of the vehicle touches or crosses the red dock near qg."""
+        """True if any hitbox corner is within touch_tol of the red dock segment near qg.
+
+        Only real proximity counts — being far past the infinite dock line does NOT count.
+        """
         qg = np.asarray(self.qg[:2], dtype=float)
         touch_tol = float(getattr(self, "dock_touch_tol", 0.12))
         half_w = float(getattr(self, "dock_active_half_width", 6.0))
-        # Approach side from a path point before the dock
-        ref = self.track_vector[max(0, len(self.track_vector) - 100)]
-        ref_side = np.sign(self._dock_signed_side(float(ref[0]), float(ref[1])))
-        if ref_side == 0:
-            ref_side = 1.0
         for px, py in self._vehicle_corners(i):
             dist, closest = self._dist_point_to_dock_segment(px, py)
             along = float(np.hypot(closest[0] - qg[0], closest[1] - qg[1]))
             if along > half_w:
                 continue
-            side = self._dock_signed_side(px, py)
-            # On the line, or already past it relative to the approach side
-            if dist <= touch_tol or side * ref_side <= 0.0:
+            if dist <= touch_tol:
                 return True
         return False
 
@@ -432,41 +429,31 @@ class TruckBackerUpperEnv(gym.Env):
             done = True
             self.stop_reason = "out_of_bounds"
 
-        # Leading contact used to score docking quality:
-        # - reverse: trailer rear bumper
-        # - forward: tractor nose
-        if self.v1x < 0:
-            t_x, t_y, _ = np.array(
-                [self.x2[self.sim_i], self.y2[self.sim_i], 1]
-            ).T + self.DCM_g(self.psi_2[self.sim_i]).dot(
-                np.array([-self.trail, 0, 1]).T
-            )
-        else:
-            t_x, t_y, _ = np.array(
-                [self.x1[self.sim_i], self.y1[self.sim_i], 1]
-            ).T + self.DCM_g(self.psi_1[self.sim_i]).dot(
-                np.array([float(self.L1), 0, 1]).T
-            )
-        d_goal = self.path_planner.distance(self.qg[0:2], [t_x, t_y])
+        # Hitbox score: closest corner of tractor+trailer rectangles to the red dock
+        corners = self._vehicle_corners(self.sim_i)
+        d_goal = min(
+            self._dist_point_to_dock_segment(cx, cy)[0] for cx, cy in corners
+        )
+        self.dock_dist = float(d_goal)  # current hitbox→dock (for HUD)
+        # Also keep distance of hitbox to the goal point (for success tolerance)
+        d_qg = min(
+            self.path_planner.distance(self.qg[0:2], [cx, cy])
+            for cx, cy in corners
+        )
         psi_goal = self.path_planner.safe_minus(self.qg[2], self.psi_2[self.sim_i])
         if d_goal < self.min_d:
-            self.min_d = d_goal.copy()
+            self.min_d = float(d_goal)
             self.min_psi = psi_goal.copy()
 
-        # End as soon as ANY part of the vehicle touches the red dock line
+        # End only when hitbox is actually near the red segment (see _vehicle_touches_dock)
         if self.t[self.sim_i] > 5.0 and self._vehicle_touches_dock(self.sim_i):
             self.fin = True
-            done = True
-            corners = self._vehicle_corners(self.sim_i)
-            d_closest = min(
-                self.path_planner.distance(self.qg[0:2], [cx, cy])
-                for cx, cy in corners
-            )
             self.goal = bool(
-                min(float(d_goal), float(d_closest)) <= self.goal_dist_tol
+                float(d_qg) <= self.goal_dist_tol
                 and abs(psi_goal) <= self.goal_heading_tol
             )
-            self.stop_reason = "success" if self.goal else "dock_miss"       
+            self.stop_reason = "success" if self.goal else "dock_miss"
+            done = True   
         
         self.s = self.get_error(self.sim_i)
          
@@ -475,21 +462,25 @@ class TruckBackerUpperEnv(gym.Env):
                                                       self.y2[self.sim_i]],
                                         [self.track_vector[self.last_index, 0],
                                         self.track_vector[self.last_index, 1]])
+        # Don't overwrite a dock / jackknife / OOB reason already decided this step
         if self.audit_error >= self.max_path_error:
             done = True
             self.dist_too_large = True
-            self.stop_reason = "dist_too_large"
+            if not self.fin and not self.jackknife and not self.out_of_bounds:
+                self.stop_reason = "dist_too_large"
 
         if abs(self.s[1]) >= self.max_heading_error:
             done = True
             self.angle_too_large = True
-            self.stop_reason = "angle_too_large"
+            if not self.fin and not self.jackknife and not self.out_of_bounds:
+                self.stop_reason = "angle_too_large"
 
         self.sim_i += 1
         if self.sim_i >= self.num_steps:
             self.times_up = True
             done = True
-            self.stop_reason = "times_up"
+            if not self.fin and not self.jackknife and not self.out_of_bounds:
+                self.stop_reason = "times_up"
  
         r = self.goal * 100 - self.jackknife * 100 \
             - self.out_of_bounds * 100 - self.times_up * 100 \
