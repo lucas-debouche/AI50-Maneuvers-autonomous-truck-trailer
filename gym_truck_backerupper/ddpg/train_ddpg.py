@@ -36,9 +36,11 @@ def make_env(course_name, velocity) -> TruckMDPEnv:
 
 
 def run_episode(env: TruckMDPEnv, agent: DDPGAgent, buffer: ReplayBuffer, sigma, total_steps, warmup, batch_size, first_seed=None, train=True):
+    qs =[]
     obs, _ = env.reset(seed=first_seed)
-    ep_reward, losses, lat_errs, steer = 0.0, [], [], [obs[4]]
+    ep_reward, losses, lat_errs, steer, terminated, truncated = 0.0, [], [], [obs[4]], False, False
     info, done = {}, False
+    cause_of_failure = "unknown"
     while not done:
         if train and total_steps < warmup:
             action = env.action_space.sample()          # pure exploration at the start
@@ -48,7 +50,9 @@ def run_episode(env: TruckMDPEnv, agent: DDPGAgent, buffer: ReplayBuffer, sigma,
         if train:
             buffer.add(obs, action, r, obs2, terminated)
             if total_steps >= warmup and len(buffer) >= batch_size:
-                losses.append(agent.update(buffer.sample(batch_size))[0])
+                lc,la = agent.update(buffer.sample(batch_size))
+                losses.append(lc)
+                qs.append(la)
             total_steps += 1
         ep_reward += r
         lat_errs.append(abs(obs2[2]) * LAT_SCALE)
@@ -56,9 +60,18 @@ def run_episode(env: TruckMDPEnv, agent: DDPGAgent, buffer: ReplayBuffer, sigma,
         obs, done = obs2, bool(terminated or truncated)
     precision = float(np.mean(lat_errs))                     # mean |lateral error| in metres
     stability = float(np.mean(np.abs(np.diff(steer))))       # mean steering variation (zig-zag)
+    if terminated:
+        if info.get("jackknife"):
+            cause_of_failure = "jackknife"
+        elif info.get("out_of_bounds"):
+            cause_of_failure = "out_of_bounds"
+        elif info.get("off_track"):
+            cause_of_failure = "off_track"
+    elif truncated:
+        cause_of_failure = "timeout"
+    
     return ep_reward, (float(np.mean(losses)) if losses else float("nan")), \
-        bool(info.get("success", False)), precision, stability, total_steps
-
+        bool(info.get("success", False)), cause_of_failure, precision, stability, total_steps, float(np.mean(qs)) if qs else float("nan")
 
 def main():
     p = argparse.ArgumentParser()
@@ -71,15 +84,30 @@ def main():
     p.add_argument("--sigma-end", type=float, default=0.05)
     p.add_argument("--sigma-decay-steps", type=int, default=100_000)
     p.add_argument("--eval-every", type=int, default=25)
+    p.add_argument(
+        "--n-eval",
+        type=int,
+        default=None,
+        help="evaluation episodes (default: 1 for fixed courses, 10 for random)",
+    )
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--run-name", default="ddpg_straight_reverse")
     p.add_argument("--init-actor", default=None, help="BC actor weights (.pt) for Imitation init")
     p.add_argument("--demos", default=None, help="npz with s,a,r,s2,done (see README)")
     args = p.parse_args()
+    if args.n_eval is not None and args.n_eval <= 0:
+        p.error("--n-eval must be a positive integer")
+    if args.n_eval is not None:
+        n_eval = args.n_eval
+    elif args.course == "random":
+        n_eval = 10
+    else:
+        n_eval = 1
 
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     env, eval_env = make_env(args.course, args.velocity), make_env(args.course, args.velocity)
+    env.action_space.seed(args.seed); #eval_env.action_space.seed(args.seed)
     obs_dim, act_dim = env.observation_space.shape[0], env.action_space.shape[0]
 
     agent = DDPGAgent(obs_dim, act_dim)
@@ -92,28 +120,31 @@ def main():
         print(f"{buffer.n_demo} demonstration transitions loaded")
 
     metrics = TrainingMetricsDirectory("./training_metrics").get_document(args.run_name)
-    out_dir = os.path.join("runs", args.run_name); os.makedirs(out_dir, exist_ok=True)
+    out_dir = os.path.join("runs", args.run_name); 
+    os.makedirs(out_dir, exist_ok=True)
 
-    total_steps, best_sr = 0, -1.0
+    total_steps, best_r = 0, -1.0
     for ep in range(1, args.episodes + 1):
         frac = min(1.0, total_steps / args.sigma_decay_steps)
         sigma = args.sigma_start + frac * (args.sigma_end - args.sigma_start)
 
-        R, loss, ok, prec, stab, total_steps = run_episode(env, agent, buffer, sigma, total_steps, 
+        R, loss, ok, cause_of_failure, prec, stab, total_steps, qs  = run_episode(env, agent, buffer, sigma, total_steps, 
                                                            args.warmup, args.batch_size,
                                                            first_seed=args.seed if ep == 1 else None)
 
-        metrics.add_record(TrainingEpisodeRecord(ep, R, loss, ok, prec, stab))
+        metrics.add_record(TrainingEpisodeRecord(ep, R, loss, ok, cause_of_failure, prec, stab))
         print(f"ep {ep:4d} | steps {total_steps:7d} | R {R:9.1f} | loss {loss:8.3f} | "
-              f"success {ok} | |e_lat| {prec:5.2f} m | sigma {sigma:.2f}")
+              f"success {ok} | cause of failure: {cause_of_failure} | |e_lat| {prec:5.2f} m | sigma {sigma:.2f}")
 
         if ep % args.eval_every == 0:
-            wins = [run_episode(eval_env, agent, buffer, 0.0, 0, 0, 0, train=False)[2] for _ in range(10)]
-            sr = float(np.mean(wins))
+            evals = [run_episode(eval_env, agent, buffer, 0.0, 0, 0, 0, train=False) for _ in range(n_eval)]
+            mean_r = float(np.mean([e[0] for e in evals]))
+            sr = float(np.mean([e[2] for e in evals]))
             print(f"   >>> eval success rate: {sr:.0%}")
             agent.save(os.path.join(out_dir, "last.pt"))
-            if sr >= best_sr:
-                best_sr = sr; agent.save(os.path.join(out_dir, "best.pt"))
+            if mean_r >= best_r:
+                best_r = mean_r
+                agent.save(os.path.join(out_dir, "best.pt"))
     env.close(); eval_env.close()
 
 
