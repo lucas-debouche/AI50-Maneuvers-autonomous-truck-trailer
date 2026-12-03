@@ -28,4 +28,4 @@ dubins_path/
 .mypy_cache/
 
 # mdp
-mdp/reports/
+gym_truck_backerupper/mdp/reports/
