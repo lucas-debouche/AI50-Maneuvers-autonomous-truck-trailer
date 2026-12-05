@@ -1,12 +1,13 @@
-from .document import TrainingMetricsDocument
-from .record import TrainingEpisodeRecord
+from .episodes import TrainingMetricsEpisodesDocument
+from .objects import TrainingEpisodeMetrics
 
 import csv as _csv
 import os as _os
 import enum as _enum
 import typing as _typing
+import pathlib as _pathlib
 
-class TrainingMetricsFile(TrainingMetricsDocument):
+class TrainingEpisodesMetricsFile(TrainingMetricsEpisodesDocument):
     class Header(_enum.Enum):
         EPISODE_ID  = 'episode_id'
         REWARD      = 'reward'
@@ -17,7 +18,7 @@ class TrainingMetricsFile(TrainingMetricsDocument):
     
     _ALL_HEADERS = [Header.EPISODE_ID, Header.REWARD, Header.LOSS, Header.WAS_SUCCESS, Header.PRECISION, Header.STABILITY]
     
-    def __init__(self, training_name: str, path: str) -> None:
+    def __init__(self, training_name: str, path: _pathlib.Path) -> None:
         super().__init__(training_name)
         
         self.__path = path
@@ -41,7 +42,7 @@ class TrainingMetricsFile(TrainingMetricsDocument):
                 raise ValueError("CSV file headers does not correspond")
 
             for row in reader:
-                self.add_record(
+                super().add_record(
                     self._csv_row_to_episode(row)
                 )
     
@@ -56,7 +57,7 @@ class TrainingMetricsFile(TrainingMetricsDocument):
             writer.writeheader()
         
     @classmethod
-    def _episode_to_csv_row(cls, episode: TrainingEpisodeRecord) -> dict[str, _typing.Any]:
+    def _episode_to_csv_row(cls, episode: TrainingEpisodeMetrics) -> dict[str, _typing.Any]:
         return {
             cls.Header.EPISODE_ID  .value : episode.episode_id,
             cls.Header.REWARD      .value : episode.reward,
@@ -67,8 +68,8 @@ class TrainingMetricsFile(TrainingMetricsDocument):
         }
 
     @classmethod
-    def _csv_row_to_episode(cls, row: dict[str, _typing.Any]) -> TrainingEpisodeRecord:
-        return TrainingEpisodeRecord(
+    def _csv_row_to_episode(cls, row: dict[str, _typing.Any]) -> TrainingEpisodeMetrics:
+        return TrainingEpisodeMetrics(
             episode_id  = int   (row[ cls.Header.EPISODE_ID  .value ]),
             reward      = float (row[ cls.Header.REWARD      .value ]),
             loss        = float (row[ cls.Header.LOSS        .value ]),
@@ -77,7 +78,7 @@ class TrainingMetricsFile(TrainingMetricsDocument):
             stability   = float (row[ cls.Header.STABILITY   .value ])
         )
     
-    def add_record(self, record: TrainingEpisodeRecord) -> None:
+    def add_record(self, record: TrainingEpisodeMetrics) -> None:
         super().add_record(record)
         
         with open(self.__path, 'a', encoding='utf-8', newline='') as file:
