@@ -7,7 +7,7 @@ from torch.utils.data import TensorDataset, DataLoader
 
 def train_im(model, X=None, y=None, epochs=100, batch_size=256):
     if X is None or y is None:
-        X, y = load_demo("demonstrations.csv")
+        X, y = load_demo("../../../demonstrations.csv")
 
     X = torch.tensor(X, dtype=torch.float32)
     y = torch.tensor(y, dtype=torch.float32)
@@ -29,7 +29,7 @@ def train_im(model, X=None, y=None, epochs=100, batch_size=256):
             optimizer.step()
 
         print(f"Epoch {epoch+1}/{epochs}, Loss: {loss.item()}")
-    torch.save(model.state_dict(), "trained_models/policy_im.pt")
+    torch.save(model.state_dict(), "../../trained_models/policy_im.pt")
 
     return model
 

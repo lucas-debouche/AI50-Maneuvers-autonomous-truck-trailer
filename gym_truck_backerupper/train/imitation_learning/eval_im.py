@@ -10,7 +10,7 @@ from render_utils import W, H, world_to_screen, draw_path, draw_dock, draw_body,
 
 
 model = Policy(15, 1)
-model.load_state_dict(torch.load("gym_truck_backerupper/trained_models/policy_im.pt"))
+model.load_state_dict(torch.load("../../trained_models/policy_im.pt"))
 model.eval()
 
 base_env = gym.make("TruckBackerUpper-v0")
