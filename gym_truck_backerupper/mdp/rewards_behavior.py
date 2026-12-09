@@ -491,7 +491,21 @@ def analyze_profile(
 
 
 def build_candidate_profiles() -> dict[str, tuple[RewardConfig, float]]:
-    default_cfg = RewardConfig()
+    default_cfg = RewardConfig(
+        survival = 0.01,
+        w_lat = 0.5,
+        lat_scale = 5.0,
+        w_trailer  = 0.5,
+        w_tractor  = 0.1,
+        head_scale = np.radians(45.0),
+        exponent = 0.4,
+        w_hitch = 0.2,
+        hitch_scale = np.radians(90.0),
+        w_action = 0.05,
+        r_success = 100.0,
+        r_failure = -100.0,
+        r_timeout = -100.0
+    )
     return {
         "Default (p=0.4)": (default_cfg, 0.99),
         "Higher Survival (0.25)": (replace(default_cfg, survival=0.25), 0.99),

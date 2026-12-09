@@ -27,13 +27,13 @@ class TruckBackend(Protocol):
 
 @dataclass
 class RewardConfig:
-    survival: float = 0.01
-    w_lat: float = 0.5
+    survival: float = 0.1
+    w_lat: float = 0.25
     lat_scale: float = 5.0
-    w_trailer: float = 0.5
-    w_tractor: float = 0.1
+    w_trailer: float = 0.25
+    w_tractor: float = 0.05
     head_scale: float = np.radians(45.0)
-    exponent: float = 0.4
+    exponent: float = 1
     w_hitch: float = 0.2
     hitch_scale: float = np.radians(90.0)
     w_action: float = 0.05
