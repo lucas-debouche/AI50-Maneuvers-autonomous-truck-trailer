@@ -5,6 +5,7 @@ Run from the repo root:
 """
 import argparse
 import os
+from pathlib import Path
 
 import gymnasium as gym
 import numpy as np
@@ -12,9 +13,9 @@ import torch
 
 import gym_truck_backerupper  # noqa: F401  (registers TruckBackerUpper-v0)
 from gym_truck_backerupper.mdp.wrap_env import GymBackerUpperBackend, TruckMDPEnv
-from gym_truck_backerupper.metrics import TrainingEpisodeRecord, TrainingMetricsDirectory
 
 from .ddpg import DDPGAgent
+from .metrics_writer import save_episode_metrics
 from .replay_buffer import ReplayBuffer
 
 # ((x0, y0, heading_deg), (xg, yg, heading_deg)) -- same convention as manual_control_pygame.py
@@ -40,7 +41,6 @@ def run_episode(env: TruckMDPEnv, agent: DDPGAgent, buffer: ReplayBuffer, sigma,
     obs, _ = env.reset(seed=first_seed)
     ep_reward, losses, lat_errs, steer, terminated, truncated = 0.0, [], [], [obs[4]], False, False
     info, done = {}, False
-    cause_of_failure = "unknown"
     while not done:
         if train and total_steps < warmup:
             action = env.action_space.sample()          # pure exploration at the start
@@ -60,18 +60,17 @@ def run_episode(env: TruckMDPEnv, agent: DDPGAgent, buffer: ReplayBuffer, sigma,
         obs, done = obs2, bool(terminated or truncated)
     precision = float(np.mean(lat_errs))                     # mean |lateral error| in metres
     stability = float(np.mean(np.abs(np.diff(steer))))       # mean steering variation (zig-zag)
-    if terminated:
-        if info.get("jackknife"):
-            cause_of_failure = "jackknife"
-        elif info.get("out_of_bounds"):
-            cause_of_failure = "out_of_bounds"
-        elif info.get("off_track"):
-            cause_of_failure = "off_track"
-    elif truncated:
-        cause_of_failure = "timeout"
+    stop_reason = str(info.get("stop_reason") or "")
+    if not stop_reason:
+        if info.get("success"):
+            stop_reason = "success"
+        elif truncated:
+            stop_reason = "times_up"
+        else:
+            stop_reason = "unknown"
     
     return ep_reward, (float(np.mean(losses)) if losses else float("nan")), \
-        bool(info.get("success", False)), cause_of_failure, precision, stability, total_steps, float(np.mean(qs)) if qs else float("nan")
+        bool(info.get("success", False)), stop_reason, precision, stability, total_steps, float(np.mean(qs)) if qs else float("nan")
 
 def main():
     p = argparse.ArgumentParser()
@@ -119,22 +118,31 @@ def main():
         buffer.add_demonstrations(d["s"], d["a"], d["r"], d["s2"], d["done"])
         print(f"{buffer.n_demo} demonstration transitions loaded")
 
-    metrics = TrainingMetricsDirectory("./training_metrics").get_document(args.run_name)
     out_dir = os.path.join("runs", args.run_name); 
     os.makedirs(out_dir, exist_ok=True)
+    metrics_path = Path(out_dir) / "metrics.csv"
 
     total_steps, best_r = 0, -1.0
     for ep in range(1, args.episodes + 1):
         frac = min(1.0, total_steps / args.sigma_decay_steps)
         sigma = args.sigma_start + frac * (args.sigma_end - args.sigma_start)
 
-        R, loss, ok, cause_of_failure, prec, stab, total_steps, qs  = run_episode(env, agent, buffer, sigma, total_steps, 
+        R, loss, ok, stop_reason, prec, stab, total_steps, qs = run_episode(env, agent, buffer, sigma, total_steps,
                                                            args.warmup, args.batch_size,
                                                            first_seed=args.seed if ep == 1 else None)
 
-        metrics.add_record(TrainingEpisodeRecord(ep, R, loss, ok, cause_of_failure, prec, stab))
+        save_episode_metrics(
+            metrics_path,
+            episode_id=ep,
+            reward=R,
+            loss=loss,
+            success=ok,
+            stop_reason=stop_reason,
+            precision=prec,
+            stability=stab,
+        )
         print(f"ep {ep:4d} | steps {total_steps:7d} | R {R:9.1f} | loss {loss:8.3f} | "
-              f"success {ok} | cause of failure: {cause_of_failure} | |e_lat| {prec:5.2f} m | sigma {sigma:.2f}")
+              f"success {ok} | stop reason: {stop_reason} | |e_lat| {prec:5.2f} m | sigma {sigma:.2f}")
 
         if ep % args.eval_every == 0:
             evals = [run_episode(eval_env, agent, buffer, 0.0, 0, 0, 0, train=False) for _ in range(n_eval)]

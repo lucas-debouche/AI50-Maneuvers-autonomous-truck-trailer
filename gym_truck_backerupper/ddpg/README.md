@@ -77,15 +77,20 @@ One update step (`DDPGAgent.update`):
 - `done` is **`terminated` only** (crash or success). A time-out (`truncated`) is not a real end of the MDP, so the agent keeps bootstrapping on it.
 - The last layer of each network is initialized with tiny weights (±3e-3) : initial steering and Q-values are close to 0 and `tanh` does not start saturated.
 - Gaussian noise is used: simpler, and generally as effective.
-- Training metrics reuse the existing `metrics` module:
+- The DDPG trainer appends one summary row per completed episode to
+`runs/<run-name>/metrics.csv`. The CSV contains:
 
 | CSV column  | Computed as                                                                           |
 | ----------- | ------------------------------------------------------------------------------------- |
+| `episode_id` | Episode number                                                                        |
 | `reward`    | Sum of rewards over the episode                                                       |
 | `loss`      | Mean critic loss over the episode (`nan` during warm-up)                              |
 | `success`   | `info["success"]` at the end of the episode                                           |
+| `stop_reason` | Simulator stop code, e.g. `success`, `dock_miss`, `jackknife`, or `times_up`          |
 | `precision` | Mean absolute lateral error of the trailer, in metres                                 |
 | `stability` | Mean absolute steering variation between steps (zig-zag indicator; lower is smoother) |
+
+Rows are appended, so use a distinct `--run-name` for each training run.
 
 ## 4. Integration with the MDP layer
 
