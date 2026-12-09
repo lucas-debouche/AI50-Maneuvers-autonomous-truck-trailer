@@ -26,3 +26,10 @@ dubins_path/
 *.mp4
 .pytest_cache/
 .mypy_cache/
+
+# mdp
+gym_truck_backerupper/mdp/reports/
+
+# ddpg
+gym_truck_backerupper/runs/
+gym_truck_backerupper/training_metrics/
