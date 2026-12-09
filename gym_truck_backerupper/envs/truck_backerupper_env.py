@@ -19,10 +19,10 @@ class TruckBackerUpperEnv(gym.Env):
     def __init__(self, render_mode=None):
         ''' '''
         self.render_mode = render_mode
-        self.min_x = -40.0
-        self.min_y = -40.0
-        self.max_x = 40.0
-        self.max_y = 40.0
+        self.min_x = -50.0
+        self.min_y = -50.0
+        self.max_x = 50.0
+        self.max_y = 50.0
 
         self.min_psi_1 = np.radians(0.0)
         self.min_psi_2 = np.radians(0.0)
@@ -39,6 +39,11 @@ class TruckBackerUpperEnv(gym.Env):
         self.max_hitch = np.radians(90.0)
         self.max_path_error = 5.0
         self.max_heading_error = np.radians(45.0)
+        # Success tolerances at the dock (manual demos need realistic margins)
+        self.goal_dist_tol = 1.5           # meters along the dock / to qg
+        self.goal_heading_tol = np.radians(20.0)  # ~20°
+        self.dock_touch_tol = 0.12         # meters: body within this of red line = touch
+        self.dock_active_half_width = 6.0  # only count touches near the dock center
 
         self.min_action = -np.radians(45.0)
         self.max_action = np.radians(45.0)
@@ -138,7 +143,9 @@ class TruckBackerUpperEnv(gym.Env):
         self.jackknife = False
         self.out_of_bounds = False
         self.times_up = False
+        self.stop_reason = ""
         self.min_d = self.max_x - self.min_x
+        self.dock_dist = self.min_d
         self.min_psi = self.max_psi_1.copy()
 
         if self.manual_track == False: 
@@ -158,30 +165,47 @@ class TruckBackerUpperEnv(gym.Env):
             self.qg = [self.x_goal, self.y_goal, self.psi_goal]
 
         self.track_vector = self.path_planner.generate(self.q0, self.qg)
-        
-        while (max(self.track_vector[:, 0]) >= self.max_x - 10.192 or
-            min(self.track_vector[:, 0]) <= self.min_x + 10.192 or
-            max(self.track_vector[:, 1]) >= self.max_y - 10.192 or
-            min(self.track_vector[:, 1]) <= self.min_y + 10.192 or 
-            any(self.path_planner.distance(pt, [self.track_vector[-1, 0],
-                self.track_vector[-1, 1]]) <= 5.0 for pt in \
-                self.track_vector[:-105, 0:2])):
+
+        def _track_invalid(track):
+            return (
+                max(track[:, 0]) >= self.max_x - 10.192 or
+                min(track[:, 0]) <= self.min_x + 10.192 or
+                max(track[:, 1]) >= self.max_y - 10.192 or
+                min(track[:, 1]) <= self.min_y + 10.192 or
+                (
+                    len(track) > 105 and
+                    any(
+                        self.path_planner.distance(
+                            pt, [track[-1, 0], track[-1, 1]]
+                        ) <= 5.0
+                        for pt in track[:-105, 0:2]
+                    )
+                )
+            )
+
+        # Manual courses must be valid: regenerating the same q0/qg forever freezes the app
+        if self.manual_track and _track_invalid(self.track_vector):
+            raise ValueError(
+                "Manual track is out of bounds or invalid. "
+                f"q0={self.q0}, qg={self.qg}"
+            )
+
+        while _track_invalid(self.track_vector):
             #print('Dubins spawned out of bounds, respawning new track')
-            if self.manual_track == False: 
-                self.x_start = int(self.np_random.integers(self.min_x, self.max_x))
-                self.y_start = int(self.np_random.integers(self.min_y, self.max_y))
-                self.psi_start = np.radians(int(self.np_random.integers(
-                                            np.degrees(self.min_psi_2), 
-                                            np.degrees(self.max_psi_2))))
+            self.x_start = int(self.np_random.integers(self.min_x, self.max_x))
+            self.y_start = int(self.np_random.integers(self.min_y, self.max_y))
+            self.psi_start = np.radians(int(self.np_random.integers(
+                                        np.degrees(self.min_psi_2),
+                                        np.degrees(self.max_psi_2))))
 
-                self.x_goal = int(self.np_random.integers(self.min_x, self.max_x))
-                self.y_goal = int(self.np_random.integers(self.min_y, self.max_y))
-                self.psi_goal = np.radians(int(self.np_random.integers(
-                                           np.degrees(self.min_psi_2),
-                                           np.degrees(self.max_psi_2))))
+            self.x_goal = int(self.np_random.integers(self.min_x, self.max_x))
+            self.y_goal = int(self.np_random.integers(self.min_y, self.max_y))
+            self.psi_goal = np.radians(int(self.np_random.integers(
+                                       np.degrees(self.min_psi_2),
+                                       np.degrees(self.max_psi_2))))
 
-                self.q0 = [self.x_start, self.y_start, self.psi_start]
-                self.qg = [self.x_goal, self.y_goal, self.psi_goal]
+            self.q0 = [self.x_start, self.y_start, self.psi_start]
+            self.qg = [self.x_goal, self.y_goal, self.psi_goal]
 
             self.track_vector = self.path_planner.generate(self.q0, self.qg)
             
@@ -292,6 +316,77 @@ class TruckBackerUpperEnv(gym.Env):
         self.h = h
         print('Changing Trailer Geometry')
 
+    def _body_corners(self, x, y, psi, rear, front, half_width):
+        c, s = np.cos(psi), np.sin(psi)
+        corners = []
+        for lx in (rear, front):
+            for ly in (-half_width, half_width):
+                corners.append(
+                    (x + lx * c - ly * s, y + lx * s + ly * c)
+                )
+        return corners
+
+    def _vehicle_corners(self, i):
+        """Tractor + trailer rectangle corners (same extents as the pygame drawing)."""
+        corners = []
+        corners.extend(
+            self._body_corners(
+                float(self.x2[i]),
+                float(self.y2[i]),
+                float(self.psi_2[i]),
+                -float(self.trail),
+                float(self.L2),
+                float(self.H_t) * 0.5,
+            )
+        )
+        corners.extend(
+            self._body_corners(
+                float(self.x1[i]),
+                float(self.y1[i]),
+                float(self.psi_1[i]),
+                0.0,
+                float(self.L1),
+                float(self.H_c) * 0.5,
+            )
+        )
+        return corners
+
+    def _dist_point_to_dock_segment(self, px, py):
+        """Distance from point to the finite red dock segment + closest point."""
+        x0, y0 = float(self.dock_x[0]), float(self.dock_y[0])
+        x1, y1 = float(self.dock_x[-1]), float(self.dock_y[-1])
+        dx, dy = x1 - x0, y1 - y0
+        length2 = dx * dx + dy * dy
+        if length2 < 1e-12:
+            return float(np.hypot(px - x0, py - y0)), (x0, y0)
+        t = ((px - x0) * dx + (py - y0) * dy) / length2
+        t = float(np.clip(t, 0.0, 1.0))
+        cx, cy = x0 + t * dx, y0 + t * dy
+        return float(np.hypot(px - cx, py - cy)), (cx, cy)
+
+    def _dock_signed_side(self, px, py):
+        """Signed side of the dock line (>0 one side, <0 the other)."""
+        x0, y0 = float(self.dock_x[0]), float(self.dock_y[0])
+        x1, y1 = float(self.dock_x[-1]), float(self.dock_y[-1])
+        return (px - x0) * (y1 - y0) - (py - y0) * (x1 - x0)
+
+    def _vehicle_touches_dock(self, i):
+        """True if any hitbox corner is within touch_tol of the red dock segment near qg.
+
+        Only real proximity counts — being far past the infinite dock line does NOT count.
+        """
+        qg = np.asarray(self.qg[:2], dtype=float)
+        touch_tol = float(getattr(self, "dock_touch_tol", 0.12))
+        half_w = float(getattr(self, "dock_active_half_width", 6.0))
+        for px, py in self._vehicle_corners(i):
+            dist, closest = self._dist_point_to_dock_segment(px, py)
+            along = float(np.hypot(closest[0] - qg[0], closest[1] - qg[1]))
+            if along > half_w:
+                continue
+            if dist <= touch_tol:
+                return True
+        return False
+
     def step(self, a):
         ''' '''
         done = False
@@ -314,50 +409,51 @@ class TruckBackerUpperEnv(gym.Env):
         if self.theta > self.max_hitch:
             self.jackknife = True
             done = True
+            self.stop_reason = "jackknife"
         elif self.theta < -self.max_hitch:
             self.jackknife = True
             done = True
+            self.stop_reason = "jackknife"
         else:
             self.jackknife = False
 
         if (self.x1[self.sim_i] >= self.max_x or
             self.x1[self.sim_i] <= self.min_x or
             self.x2[self.sim_i] >= self.max_x or
-            self.x2[self.sim_i] <= self.min_y or
+            self.x2[self.sim_i] <= self.min_x or
             self.y1[self.sim_i] >= self.max_y or
             self.y1[self.sim_i] <= self.min_y or
             self.y2[self.sim_i] >= self.max_y or
             self.y2[self.sim_i] <= self.min_y):
             self.out_of_bounds = True
             done = True
+            self.stop_reason = "out_of_bounds"
 
-        t_x, t_y, _ = np.array([self.x2[self.sim_i], self.y2[self.sim_i], 1]).T + \
-                               self.DCM_g(self.psi_2[self.sim_i]).dot(
-                               np.array([-self.trail, 0, 1]).T)
-        d_goal =  self.path_planner.distance(self.qg[0:2], 
-                                             [t_x, 
-                                              t_y])
-        psi_goal = self.path_planner.safe_minus(self.qg[2], 
-                                                self.psi_2[self.sim_i])
+        # Hitbox score: closest corner of tractor+trailer rectangles to the red dock
+        corners = self._vehicle_corners(self.sim_i)
+        d_goal = min(
+            self._dist_point_to_dock_segment(cx, cy)[0] for cx, cy in corners
+        )
+        self.dock_dist = float(d_goal)  # current hitbox→dock (for HUD)
+        # Also keep distance of hitbox to the goal point (for success tolerance)
+        d_qg = min(
+            self.path_planner.distance(self.qg[0:2], [cx, cy])
+            for cx, cy in corners
+        )
+        psi_goal = self.path_planner.safe_minus(self.qg[2], self.psi_2[self.sim_i])
         if d_goal < self.min_d:
-            self.min_d = d_goal.copy()
+            self.min_d = float(d_goal)
             self.min_psi = psi_goal.copy()
-         
-        if d_goal < 5.0 and abs(psi_goal) < np.radians(45):
-            self.goal_side = ((self.dock_y[0] - self.dock_y[-1]) * \
-                             (self.track_vector[-100, 0] - self.dock_x[0]) + \
-                             (self.dock_x[-1] - self.dock_x[0]) * \
-                             (self.track_vector[-100, 1] - self.dock_y[0])) * \
-                             ((self.dock_y[0] - self.dock_y[-1]) * \
-                             (t_x - self.dock_x[0]) + \
-                             (self.dock_x[-1] - self.dock_x[0]) * \
-                             (t_y - self.dock_y[0]))
-            if self.goal_side < 0 and self.t[self.sim_i] > 5.0:
-                done = True
-                self.fin = True
 
-        self.goal = bool(self.min_d <= 0.15 and abs(self.min_psi) <= 0.1 
-                         and self.fin)       
+        # End only when hitbox is actually near the red segment (see _vehicle_touches_dock)
+        if self.t[self.sim_i] > 5.0 and self._vehicle_touches_dock(self.sim_i):
+            self.fin = True
+            self.goal = bool(
+                float(d_qg) <= self.goal_dist_tol
+                and abs(psi_goal) <= self.goal_heading_tol
+            )
+            self.stop_reason = "success" if self.goal else "dock_miss"
+            done = True   
         
         self.s = self.get_error(self.sim_i)
          
@@ -366,18 +462,25 @@ class TruckBackerUpperEnv(gym.Env):
                                                       self.y2[self.sim_i]],
                                         [self.track_vector[self.last_index, 0],
                                         self.track_vector[self.last_index, 1]])
+        # Don't overwrite a dock / jackknife / OOB reason already decided this step
         if self.audit_error >= self.max_path_error:
             done = True
             self.dist_too_large = True
+            if not self.fin and not self.jackknife and not self.out_of_bounds:
+                self.stop_reason = "dist_too_large"
 
         if abs(self.s[1]) >= self.max_heading_error:
             done = True
             self.angle_too_large = True
+            if not self.fin and not self.jackknife and not self.out_of_bounds:
+                self.stop_reason = "angle_too_large"
 
         self.sim_i += 1
         if self.sim_i >= self.num_steps:
             self.times_up = True
             done = True
+            if not self.fin and not self.jackknife and not self.out_of_bounds:
+                self.stop_reason = "times_up"
  
         r = self.goal * 100 - self.jackknife * 100 \
             - self.out_of_bounds * 100 - self.times_up * 100 \
@@ -408,6 +511,7 @@ class TruckBackerUpperEnv(gym.Env):
             "min_psi": self.min_psi,
             "dist_too_large": self.dist_too_large,
             "angle_too_large": self.angle_too_large,
+            "stop_reason": self.stop_reason,
             "t": self.t[self.sim_i - 1],
         }
         return self.s.astype(np.float32), float(np.asarray(r).reshape(())), terminated, truncated, info
