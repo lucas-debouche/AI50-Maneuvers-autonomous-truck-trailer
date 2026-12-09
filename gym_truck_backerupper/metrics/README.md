@@ -1,100 +1,135 @@
-# training_metrics
+# metrics
 
-A lightweight submodule for storing, loading and managing training episode metrics using CSV files.
-
-Each training session is associated with a CSV file that is automatically created or loaded on first access. Records are appended to disk immediately when added. CSV files use `;` as a delimiter.
-
-## Features
-
-- Store metrics for multiple training sessions
-- Automatically create a CSV file when accessing a new training
-- Load existing training metrics from a directory on startup
-- Append new episode records to disk immediately
-- Validate CSV headers when loading existing files
-
-## Data Structure
-
-Each episode is represented by a `TrainingEpisodeRecord`:
-
-| Field | Type | Description |
-|---|---|---|
-| `episode_id` | `int` | Episode identifier |
-| `reward` | `float` | Episode reward |
-| `loss` | `float` | Episode loss |
-| `was_success` | `bool` | Whether the episode was successful |
-| `precision` | `float` | Episode driving precision |
-| `stability` | `float` | Episode driving stability |
+Python package to store and reload training metrics for reinforcement-learning
+sessions (tractor–trailer environment: per-episode summaries plus per-step
+rollout records). Metrics are persisted as `;`-delimited CSV files and lazily
+loaded on first access.
 
 ## Usage
 
-### Import
-
 ```python
-from metrics import TrainingMetricsDirectory, TrainingEpisodeRecord
+from pathlib import Path
+from metrics import TrainingMetricsDirectory
+from metrics.objects import TrainingEpisodeMetrics, TrainingEpisodeStepMetrics
+
+# Open (or create) a metrics root
+metrics = TrainingMetricsDirectory(Path("~/trainings").expanduser())
+metrics.load_all_methods()          # optional: preload all methods found on disk
+
+# A "method" is one training run; get_element lazily loads or creates it
+method = metrics.get_element("myrun")
+
+# --- Per-episode summary (episodes_results.csv) ---
+episodes = method.episodes_file
+episodes.add_record(TrainingEpisodeMetrics(
+    episode_id=3, reward=12.5, loss=0.02,
+    was_success=True, precision=0.9, stability=0.8,
+))
+
+# --- Per-step rollout of one episode (episodes/<id>.csv) ---
+steps = method.episodes_directory.get_element(3)
+steps.add_row(TrainingEpisodeStepMetrics(
+    episode_id=3,
+    course="course_a", direction="forward",
+    obs_tractor_heading_err=0.1, obs_trailer_heading_err=0.05,
+    # ... remaining obs_*, action_steer, reward, next_obs_*, and flags
+    terminated=False, truncated=False, success=True,
+))
+
+# --- Reading back ---
+for record in method.episodes_file.all_records:
+    print(record.episode_id, record.reward, record.was_success)
+
+steps.load_all_episodes()           # preload every episode file of this method
+episode_rows = method.episodes_directory.get_element(3).all_records
 ```
 
-### Create a metrics directory
+## Implementation details
 
-```python
-metrics = TrainingMetricsDirectory("./training_metrics")
-```
+### On-disk layout
 
-The directory is created if it does not exist. Existing CSV files are loaded automatically.
-
-### Access a training document
-
-```python
-document = metrics.get_document("my_training") # for example, metrics.get_document("proximal_policy")
-```
-
-If no CSV file exists for that training name, one is created automatically.
-
-### Add an episode record
-
-```python
-record = TrainingEpisodeRecord(
-    episode_id=1,
-    reward=100.0,
-    loss=0.05,
-    was_success=True,
-    precision=0.95,
-    stability=0.90
-)
-
-document.add_record(record)
-```
-
-The record is immediately appended to the CSV file.
-
-### Retrieve all records
-
-```python
-for record in document.all_records:
-    print(record)
-```
-
-## CSV Format
-
-Each training run is stored in a separate `;`-delimited CSV file.
-
-**Example — `my_training.csv`:**
+The root is a `TrainingMetricsDirectory`. Each training *method* lives in a
+directory named `<method>.csv` under the root:
 
 ```
-episode_id;reward;loss;success;precision;stability
-1;100.0;0.05;True;0.95;0.9
-2;120.0;0.03;True;0.97;0.92
-3;50.0;0.15;False;0.8;0.75
+<root>/
+└── <method 1>.csv/
+|   ├── episodes_results.csv        # one row per episode (summary)
+|   └── episodes/
+|       ├── 0.csv                   # one row per step of episode 0
+|       ├── 1.csv
+|       └── ...
+└── <method 2>.csv/
+    ├── episodes_results.csv        # one row per episode (summary)
+    └── episodes/
+        ├── 0.csv                   # one row per step of episode 0
+        ├── 1.csv
+        └── ...
 ```
 
-> ⚠️ Manually edited files must preserve the exact header order, or loading will raise a `ValueError`.
+A method is registered by its name. `load_all_methods()` scans the root for
+entries whose name ends in `.csv`; a missing method is created on first access
+(`get_element`) with the same layout.
 
-## Class Overview
+### CSV formats
 
-| Class | Responsibility |
-|---|---|
-| `TrainingEpisodeRecord` | Immutable dataclass representing a single episode |
-| `TrainingMetricsDocument` | In-memory collection of episode records |
-| `TrainingMetricsFile` | Extends `TrainingMetricsDocument` with CSV read/write support |
-| `TrainingMetricsRepertory` | Generic cache of named documents |
-| `TrainingMetricsDirectory` | Extends `TrainingMetricsRepertory` to manage a folder of CSV files |
+Both formats use `;` as delimiter and are validated against their exact header
+list on load; a missing file is created with the header row. Bool values are
+read from `true` / `1` / `yes` (case-insensitive).
 
+#### `episodes_results.csv`
+
+| header      | type  |
+|-------------|-------|
+| episode_id  | int   |
+| reward      | float |
+| loss        | float |
+| success     | bool  |
+| precision   | float |
+| stability   | float |
+
+One row per completed episode.
+
+#### `episodes/<episode_id>.csv`
+
+One row per environment step, describing the observation before the action,
+the action, the reward, the resulting observation, and how the step ended:
+
+| header                          | type  |
+|---------------------------------|-------|
+| episode_id                      | int   |
+| course                          | str   |
+| direction                       | str   |
+| obs_tractor_heading_err         | float |
+| obs_trailer_heading_err         | float |
+| obs_trailer_lat_err             | float |
+| obs_hitch                       | float |
+| obs_steering                    | float |
+| obs_velocity                    | float |
+| obs_preview_x1 / obs_preview_y1 | float |
+| obs_preview_x2 / obs_preview_y2 | float |
+| obs_preview_x3 / obs_preview_y3 | float |
+| obs_goal_x / obs_goal_y         | float |
+| obs_goal_heading                | float |
+| action_steer                    | float |
+| reward                          | float |
+| next_obs_*                      | float | (same fields as `obs_*`, after the action)
+| terminated                      | bool  |
+| truncated                       | bool  |
+| success                         | bool  |
+
+### Class overview
+
+| class | role |
+|-------|------|
+| `TrainingMetricsRepertory[_D, _K]` | generic lazy cache: `register_element`, `get_element` (creates on miss via `_new_element`), `knows_element` |
+| `TrainingMetricsDirectory` | root repertory keyed by method name (`str`) |
+| `TrainingMethodMetricsDirectory` | one method: holds its episodes file + episodes directory |
+| `TrainingEpisodesMetricsFile` | per-episode summary CSV (`episodes_results.csv`) |
+| `TrainingEpisodesMetricsDirectory` | repertory of episode step files, keyed by episode id (`int`) |
+| `TrainingEpisodeFile` | per-episode step CSV (`<episode_id>.csv`) |
+| `TrainingMetricsEpisodesDocument` / `TrainingEpisodeStepsMetricsDocument` | in-memory records containers |
+| `TrainingEpisodeMetrics` | frozen dataclass, one episode summary |
+| `TrainingEpisodeStepMetrics` | frozen dataclass, one environment step |
+
+Requires Python 3.9+.

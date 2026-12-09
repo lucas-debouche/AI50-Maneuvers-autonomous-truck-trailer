@@ -12,5 +12,7 @@ setup(
         "matplotlib>=3.7,<3.10",
         "gymnasium>=0.29,<1.2",
         "pygame>=2.5,<3",
+        "pandas>=2.0,<2.1",
+        "torch>=2.0,<2.1",
     ],
 )

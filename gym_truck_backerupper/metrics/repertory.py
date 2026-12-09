@@ -1,22 +1,27 @@
-from .document import TrainingMetricsDocument
+import abc as _abc
 
 import typing as _typing
 
-_D = _typing.TypeVar("_D", bound=TrainingMetricsDocument)
+_D = _typing.TypeVar("_D")
+_K = _typing.TypeVar("_K")
 
-class TrainingMetricsRepertory(_typing.Generic[_D]):
+class TrainingMetricsRepertory(_typing.Generic[_D, _K], _abc.ABC):
     def __init__(self) -> None:
-        self.__documents_cache: dict[str, _D] = {}
+        self.__cache: dict[_K, _D] = {}
         
-    def register_document(self, document: _D) -> None:
-        self.__documents_cache[document.training_name] = document
+    def register_element(self, key: _K, document: _D) -> None:
+        self.__cache[key] = document
     
-    def get_document(self, training_name: str) -> _D:
-        if not training_name in self.__documents_cache:
-            raise ReferenceError(f"unknown document {training_name!r}")
+    @_abc.abstractmethod
+    def _new_element(self, key: _K) -> _D:
+        ...
+    
+    def get_element(self, key: _K) -> _D:
+        if not key in self.__cache:
+            self.__cache[key] = self._new_element(key)
         
-        return self.__documents_cache[training_name]
+        return self.__cache[key]
     
-    def knows_document(self, training_name: str) -> bool:
-        return training_name in self.__documents_cache
+    def knows_element(self, key: _K) -> bool:
+        return key in self.__cache
     
