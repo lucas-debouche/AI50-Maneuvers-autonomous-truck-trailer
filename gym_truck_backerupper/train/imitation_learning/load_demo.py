@@ -7,5 +7,5 @@ def load_demo(demo_path):
     return X, y
 
 if __name__ == "__main__":
-    X, y = load_demo("demonstrations.csv")
+    X, y = load_demo("../../../demonstrations.csv")
     print(X.shape, y.shape)
