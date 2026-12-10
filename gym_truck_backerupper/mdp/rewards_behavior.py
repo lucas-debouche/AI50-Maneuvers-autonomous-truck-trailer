@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
-from typing import Callable
+from typing import Callable, TypedDict
 
 import matplotlib
 matplotlib.use("Agg")
@@ -69,6 +69,17 @@ class ProfileDiagnostics:
     gradient_at_small_error: float
     scenario_returns: dict[str, ReturnBreakdown]
     invariants: dict[str, bool]
+
+
+class InteractionAnalysis(TypedDict):
+    param_names: list[str]
+    param_ranges: dict[str, tuple[float, float]]
+    main_effects: dict[str, np.ndarray]
+    interaction_matrices: dict[str, np.ndarray]
+    top_pairs: dict[str, list[tuple[str, str, float]]]
+    reference_config: RewardConfig
+    reference_gamma: float
+    reference_profile: str
 
 
 def build_analytical_scenarios() -> list[BehavioralScenario]:
@@ -491,47 +502,22 @@ def analyze_profile(
 
 
 def build_candidate_profiles() -> dict[str, tuple[RewardConfig, float]]:
-    default_cfg = RewardConfig(
-        survival = 0.01,
-        w_lat = 0.5,
-        lat_scale = 5.0,
-        w_trailer  = 0.5,
-        w_tractor  = 0.1,
-        head_scale = np.radians(45.0),
-        exponent = 0.4,
-        w_hitch = 0.2,
-        hitch_scale = np.radians(90.0),
-        w_action = 0.05,
-        r_success = 100.0,
-        r_failure = -100.0,
-        r_timeout = -100.0
-    )
+    default_cfg = RewardConfig()
     return {
-        "Default (p=0.4)": (default_cfg, 0.99),
-        "Higher Survival (0.25)": (replace(default_cfg, survival=0.25), 0.99),
-        "Linear Error (p=1.0)": (replace(default_cfg, exponent=1.0, survival=0.05), 0.99),
+        f"Default (p={default_cfg.exponent})": (default_cfg, 0.99),
+        f"Higher Survival ({default_cfg.survival+0.25})": (replace(default_cfg, survival=default_cfg.survival+0.25), 0.99),
+        f"Linear Error (p=1.5)": (replace(default_cfg, exponent=1.5, survival=0.05), 0.99),
         "Quadratic Error (p=2.0)": (replace(default_cfg, exponent=2.0, survival=0.05), 0.99),
-        "Balanced Linear": (
-            RewardConfig(
-                survival=0.10,
-                w_lat=0.25,
-                w_trailer=0.25,
-                w_tractor=0.05,
-                exponent=1.0,
-                w_hitch=0.20,
-                w_action=0.05,
-                r_success=100.0,
-                r_failure=-100.0,
-                r_timeout=-100.0,
-            ),
-            0.99,
-        ),
+        "Lesser actor errors": (replace(default_cfg, w_lat=0.15, w_trailer=0.15, w_tractor=0.05), 0.99),
     }
 
 
 def compute_pairwise_interaction_analysis(
     scenarios: list[BehavioralScenario],
-) -> dict[str, object]:
+    baseline_cfg: RewardConfig | None = None,
+    baseline_gamma: float = 0.99,
+    reference_profile: str = "",
+) -> InteractionAnalysis:
     sc_map = {sc.name: sc for sc in scenarios}
     param_ranges: dict[str, tuple[float, float]] = {
         "survival": (0.01, 0.25),
@@ -547,19 +533,12 @@ def compute_pairwise_interaction_analysis(
         "gamma": (0.95, 0.995),
     }
     param_names = list(param_ranges.keys())
+    baseline_cfg = baseline_cfg or RewardConfig()
     baseline = {
-        "survival": 0.01,
-        "w_lat": 0.50,
-        "w_trailer": 0.50,
-        "w_tractor": 0.10,
-        "exponent": 0.40,
-        "w_hitch": 0.20,
-        "w_action": 0.05,
-        "r_success": 100.0,
-        "r_failure": -100.0,
-        "r_timeout": -100.0,
-        "gamma": 0.99,
+        config_field.name: getattr(baseline_cfg, config_field.name)
+        for config_field in fields(RewardConfig)
     }
+    baseline["gamma"] = baseline_gamma
 
     def eval_point(overrides: dict[str, float]) -> dict[str, float]:
         vals = dict(baseline)
@@ -623,6 +602,9 @@ def compute_pairwise_interaction_analysis(
         "main_effects": main_effects,
         "interaction_matrices": interaction_matrices,
         "top_pairs": top_pairs,
+        "reference_config": baseline_cfg,
+        "reference_gamma": baseline_gamma,
+        "reference_profile": reference_profile,
     }
 
 
@@ -682,9 +664,9 @@ def plot_scenario_returns_and_decomposition(
     diagnostics: dict[str, ProfileDiagnostics],
     scenarios: list[BehavioralScenario],
 ) -> None:
-    default_diag = diagnostics["Default (p=0.4)"]
-    sc_names = [sc.name for sc in scenarios]
-    short_names = [sc.short_name for sc in scenarios]
+    reference_name, reference_diag = next(iter(diagnostics.items()))
+    sc_names = [scenario.name for scenario in scenarios]
+    short_names = [scenario.short_name for scenario in scenarios]
 
     fig, axes = plt.subplots(1, 2, figsize=(15, 5.8), gridspec_kw={"width_ratios": [1.15, 1.0]})
 
@@ -704,7 +686,7 @@ def plot_scenario_returns_and_decomposition(
     pos_left = np.zeros(len(sc_names))
     neg_left = np.zeros(len(sc_names))
     for key in term_keys:
-        vals = np.array([getattr(default_diag.scenario_returns[s], key) for s in sc_names])
+        vals = np.array([getattr(reference_diag.scenario_returns[name], key) for name in sc_names])
         pos_vals = np.maximum(vals, 0.0)
         neg_vals = np.minimum(vals, 0.0)
         if np.any(pos_vals > 0):
@@ -715,7 +697,7 @@ def plot_scenario_returns_and_decomposition(
             ax.barh(y, neg_vals, left=neg_left, color=term_colors[key], label=lbl, height=0.58)
             neg_left += neg_vals
 
-    totals = [default_diag.scenario_returns[s].total_discounted for s in sc_names]
+    totals = [reference_diag.scenario_returns[name].total_discounted for name in sc_names]
     ax.scatter(totals, y, color="black", zorder=5, s=40, label="Net Return G")
     for idx, tot in enumerate(totals):
         offset = 3.5 if tot >= 0 else -3.5
@@ -727,8 +709,8 @@ def plot_scenario_returns_and_decomposition(
     ax.set_yticklabels(short_names)
     ax.invert_yaxis()
     ax.set_xlim(-126, 46)
-    ax.set_xlabel("Discounted Contribution to Return G (gamma = 0.99)")
-    ax.set_title("Default RewardConfig: Term Attribution by Archetype")
+    ax.set_xlabel(f"Discounted Contribution to Return G (gamma = {reference_diag.gamma:g})")
+    ax.set_title(f"Reference RewardConfig ({reference_name}): Term Attribution")
     ax.grid(True, axis="x", alpha=0.25)
     ax.legend(fontsize=8, loc="upper left", ncol=2, framealpha=0.92)
 
@@ -756,7 +738,10 @@ def plot_scenario_returns_and_decomposition(
 
 
 def plot_pairwise_interaction_surfaces(
-    output_path: Path, default_cfg: RewardConfig, scenarios: list[BehavioralScenario]
+    output_path: Path,
+    reference_cfg: RewardConfig,
+    scenarios: list[BehavioralScenario],
+    gamma: float = 0.99,
 ) -> None:
     sc_map = {sc.name: sc for sc in scenarios}
     fig, axes = plt.subplots(2, 2, figsize=(13.5, 10.5))
@@ -767,18 +752,18 @@ def plot_pairwise_interaction_surfaces(
     for i, w_tot in enumerate(w_grid):
         for j, exp_v in enumerate(exp_grid):
             cfg = replace(
-                default_cfg,
+                reference_cfg,
                 w_lat=0.45 * w_tot,
                 w_trailer=0.45 * w_tot,
                 w_tractor=0.10 * w_tot,
                 exponent=float(exp_v),
             )
-            thr = solve_uniform_error_threshold(cfg, (1.0 - 0.99) * cfg.r_failure)
+            thr = solve_uniform_error_threshold(cfg, (1.0 - gamma) * cfg.r_failure)
             z1[i, j] = 1.05 if np.isinf(thr) else thr
 
     ax = axes[0, 0]
     im1 = ax.contourf(exp_grid, w_grid, z1, levels=16, cmap="RdYlGn")
-    ax.scatter([default_cfg.exponent], [default_cfg.w_lat + default_cfg.w_trailer + default_cfg.w_tractor], color="black", s=60, marker="X", label="Default")
+    ax.scatter([reference_cfg.exponent], [reference_cfg.w_lat + reference_cfg.w_trailer + reference_cfg.w_tractor], color="black", s=60, marker="X", label="Reference")
     fig.colorbar(im1, ax=ax, label="Critical error u* (1.05 = safe)")
     ax.set_title("exponent x Total Tracking Weight -> Crash Threshold u*")
     ax.set_xlabel("exponent")
@@ -790,13 +775,13 @@ def plot_pairwise_interaction_surfaces(
     z2 = np.zeros((len(rfail_grid), len(gamma_grid)))
     for i, rf in enumerate(rfail_grid):
         for j, gm in enumerate(gamma_grid):
-            cfg = replace(default_cfg, r_failure=float(rf))
+            cfg = replace(reference_cfg, r_failure=float(rf))
             k_be = compute_break_even_horizon(cfg, float(gm), u_moderate=0.70)
             z2[i, j] = 400.0 if np.isinf(k_be) else min(k_be, 400.0)
 
     ax = axes[0, 1]
     im2 = ax.contourf(gamma_grid, rfail_grid, z2, levels=16, cmap="viridis")
-    ax.scatter([0.99], [default_cfg.r_failure], color="red", s=60, marker="X", label="Default")
+    ax.scatter([gamma], [reference_cfg.r_failure], color="red", s=60, marker="X", label="Reference")
     fig.colorbar(im2, ax=ax, label="Break-even horizon K_max (steps)")
     ax.set_title("gamma x r_failure -> Break-Even Horizon (u = 0.70)")
     ax.set_xlabel("Discount factor gamma")
@@ -808,15 +793,15 @@ def plot_pairwise_interaction_surfaces(
     z3 = np.zeros((len(surv_grid), len(exp_grid3)))
     for i, sv in enumerate(surv_grid):
         for j, exp_v in enumerate(exp_grid3):
-            cfg = replace(default_cfg, survival=float(sv), exponent=float(exp_v))
-            g_imp = evaluate_scenario(sc_map["Imperfect Recovery"], cfg, 0.99).total_discounted
-            g_ec = evaluate_scenario(sc_map["Early Crash"], cfg, 0.99).total_discounted
+            cfg = replace(reference_cfg, survival=float(sv), exponent=float(exp_v))
+            g_imp = evaluate_scenario(sc_map["Imperfect Recovery"], cfg, gamma).total_discounted
+            g_ec = evaluate_scenario(sc_map["Early Crash"], cfg, gamma).total_discounted
             z3[i, j] = g_imp - g_ec
 
     ax = axes[1, 0]
     im3 = ax.contourf(exp_grid3, surv_grid, z3, levels=18, cmap="coolwarm")
     ax.contour(exp_grid3, surv_grid, z3, levels=[0.0], colors="black", linewidths=2.0)
-    ax.scatter([default_cfg.exponent], [default_cfg.survival], color="black", s=60, marker="X", label="Default")
+    ax.scatter([reference_cfg.exponent], [reference_cfg.survival], color="black", s=60, marker="X", label="Reference")
     fig.colorbar(im3, ax=ax, label="G(Imperfect) - G(Early Crash)")
     ax.set_title("exponent x survival -> Margin over Early Crash")
     ax.set_xlabel("exponent")
@@ -828,14 +813,14 @@ def plot_pairwise_interaction_surfaces(
     z4 = np.zeros((len(whitch_grid), len(wlat_grid)))
     for i, wh in enumerate(whitch_grid):
         for j, wl in enumerate(wlat_grid):
-            cfg = replace(default_cfg, w_lat=float(wl), w_hitch=float(wh))
-            g_nom = evaluate_scenario(sc_map["Nominal Success"], cfg, 0.99).total_discounted
-            g_osc = evaluate_scenario(sc_map["Aggressive Oscillation"], cfg, 0.99).total_discounted
+            cfg = replace(reference_cfg, w_lat=float(wl), w_hitch=float(wh))
+            g_nom = evaluate_scenario(sc_map["Nominal Success"], cfg, gamma).total_discounted
+            g_osc = evaluate_scenario(sc_map["Aggressive Oscillation"], cfg, gamma).total_discounted
             z4[i, j] = g_nom - g_osc
 
     ax = axes[1, 1]
     im4 = ax.contourf(wlat_grid, whitch_grid, z4, levels=16, cmap="YlGnBu")
-    ax.scatter([default_cfg.w_lat], [default_cfg.w_hitch], color="red", s=60, marker="X", label="Default")
+    ax.scatter([reference_cfg.w_lat], [reference_cfg.w_hitch], color="red", s=60, marker="X", label="Reference")
     fig.colorbar(im4, ax=ax, label="G(Nominal) - G(Oscillation)")
     ax.set_title("w_lat x w_hitch -> Tracking vs. Stability Separation")
     ax.set_xlabel("w_lat")
@@ -849,7 +834,7 @@ def plot_pairwise_interaction_surfaces(
 
 
 def plot_interaction_matrix(
-    output_path: Path, interaction_data: dict[str, object]
+    output_path: Path, interaction_data: InteractionAnalysis
 ) -> None:
     param_names: list[str] = interaction_data["param_names"]
     main_effects: dict[str, np.ndarray] = interaction_data["main_effects"]
@@ -917,7 +902,8 @@ def plot_horizon_and_termination_dynamics(
             returns.append(g_val)
         ax.plot(horizons, returns, label=pname, linewidth=2.0)
 
-    ax.axhline(-100.0, color="#8b0000", linestyle="--", linewidth=1.4, label="Immediate Crash (r_failure = -100)")
+    for pname, (cfg, _) in profiles.items():
+        ax.axhline(cfg.r_failure, linestyle="--", alpha=0.4, label=f"{pname} failure reward")
     ax.axhline(0.0, color="#444444", linestyle=":", linewidth=1.1)
     ax.set_title("Discounted Return vs. Horizon (High Initial Error u = 0.75)")
     ax.set_xlabel("Steps to Success K")
@@ -959,272 +945,194 @@ def format_horizon(val: float) -> str:
     return f"{val:.1f} steps"
 
 
+def format_report_value(value: float) -> str:
+    if np.isnan(value):
+        return "nan"
+    if np.isposinf(value):
+        return "inf"
+    if np.isneginf(value):
+        return "-inf"
+    return f"{value:.6g}"
+
+
 def generate_markdown_report(
     output_path: Path,
     diagnostics: dict[str, ProfileDiagnostics],
     scenarios: list[BehavioralScenario],
-    interaction_data: dict[str, object],
+    interaction_data: InteractionAnalysis,
     consistency_diff: float,
 ) -> None:
-    default_diag = diagnostics["Default (p=0.4)"]
-    dcfg = default_diag.cfg
-    crash_line = (1.0 - default_diag.gamma) * dcfg.r_failure
-    top_crash_pairs: list[tuple[str, str, float]] = interaction_data["top_pairs"]["crash_margin"]
-    top_thresh_pairs: list[tuple[str, str, float]] = interaction_data["top_pairs"]["u_crash"]
-    main_crash: np.ndarray = interaction_data["main_effects"]["crash_margin"]
-    param_names: list[str] = interaction_data["param_names"]
+    def cell(value: object) -> str:
+        return str(value).replace("|", "\\|").replace("\n", " ")
 
-    lines: list[str] = []
-    lines.append("# Analytical Study of TruckMDP Reward Behavior and Parameter Interactions")
-    lines.append("")
-    lines.append(
-        "This report provides a purely mathematical and scenario-based analysis of `RewardConfig` and `TruckMDP.reward` "
-        "without running DRL training (PPO/DDPG) or physics simulator rollouts. All reward evaluations were cross-checked "
-        f"against `TruckMDP.reward` (maximum numerical discrepancy: `{consistency_diff:.2e}`)."
-    )
-    lines.append("")
-    lines.append("## 1. Executive Diagnosis of the Default Configuration")
-    lines.append("")
-    lines.append("Under the default parameters (`survival = 0.01`, `w_lat = 0.5`, `w_trailer = 0.5`, `w_tractor = 0.1`, "
-                 "`exponent = 0.4`, `w_hitch = 0.2`, `w_action = 0.05`, `r_success = +100`, `r_failure = -100`, "
-                 "`r_timeout = -100`, `gamma = 0.99`):")
-    lines.append("")
-    lines.append(
-        f"- **Narrow positive-reward region**: Under uniform normalized error $u$, the per-step reward turns negative "
-        f"as soon as $u > {default_diag.u_zero:.4f}$ ({100.0 * default_diag.u_zero:.2f}% of failure bounds)."
-    )
-    lines.append(
-        f"- **Severe small-error penalty**: Because `exponent = 0.4` is strongly concave, an error at only 10% of the "
-        f"threshold already induces $0.1^{{0.4}} \\approx 0.398$ normalized penalty. The small-to-large penalty ratio "
-        f"$P(0.1)/P(0.8)$ is **{default_diag.small_to_large_ratio:.3f}** (nearly half of the near-crash penalty is paid at just 10% error)."
-    )
-    lines.append(
-        f"- **Infinite gradient at zero error**: At $u = 0.05$, the tracking gradient magnitude is "
-        f"**{default_diag.gradient_at_small_error:.2f}**, and it diverges as $u \\to 0$. In continuous control, this can induce "
-        f"high-frequency steering chatter around the reference line."
-    )
-    lines.append(
-        f"- **Bellman early-termination threshold**: Delaying a failure by one step is mathematically profitable only if "
-        f"$r_{{\\text{{step}}}} > (1 - \\gamma)\\,r_{{\\text{{failure}}}} = {crash_line:.2f}$. Under uniform normalized error, "
-        f"the default config crosses this threshold at **$u^* = {default_diag.u_crash_threshold:.3f}$** "
-        f"({100.0 * default_diag.u_crash_threshold:.1f}% of the track limit). Above $u^*$, crashing one step earlier yields "
-        f"higher discounted return than surviving one more step."
-    )
-    lines.append(
-        f"- **Horizon vulnerability**: At moderate error ($u = 0.35$), net discounted return turns negative beyond "
-        f"**{format_horizon(default_diag.zero_crossing_horizon_moderate)}**, while under high persistent error ($u = 0.75$), "
-        f"surviving to `success` remains preferable to `Early Crash` only up to "
-        f"**{format_horizon(default_diag.break_even_horizon_high)}**."
-    )
-    lines.append("")
-    lines.append("![Per-step reward anatomy and exponent effect](01_per_step_anatomy_and_exponent.png)")
-    lines.append("")
+    profile_names = list(diagnostics)
+    config_fields = [config_field.name for config_field in fields(RewardConfig)]
+    metric_names = [
+        "u_zero",
+        "u_crash_threshold",
+        "max_step_penalty",
+        "min_step_reward",
+        "reward_range",
+        "break_even_horizon_moderate",
+        "break_even_horizon_high",
+        "zero_crossing_horizon_moderate",
+        "small_to_large_ratio",
+        "gradient_at_small_error",
+    ]
 
-    lines.append("## 2. Behavioral Archetypes & Term Attribution")
-    lines.append("")
-    lines.append(
-        "Seven analytical trajectory archetypes were evaluated with $\\gamma = 0.99$ to measure how `RewardConfig` ranks "
-        "competing behaviors and which terms dominate the return."
-    )
-    lines.append("")
-    lines.append("| Archetype | Outcome | Steps | Mean r_step | Discounted G (Default) | Survival | Tracking (lat+trl+trc) | Hitch + Action | Terminal |")
-    lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|")
-    for sc in scenarios:
-        rb = default_diag.scenario_returns[sc.name]
-        track_sum = rb.lat + rb.trailer + rb.tractor
-        stab_sum = rb.hitch + rb.action
+    lines = [f"# {output_path.stem.replace('_', ' ').title()}", ""]
+    lines.extend([
+        "## Configuration values",
+        "",
+        "| Profile | gamma | " + " | ".join(config_fields) + " |",
+        "|---|---:|" + "---:|" * len(config_fields),
+    ])
+    for profile_name, diag in diagnostics.items():
+        config_values = [cell(getattr(diag.cfg, name)) for name in config_fields]
         lines.append(
-            f"| {sc.name} | {sc.outcome} | {len(sc.steps)} | {rb.mean_step_reward:.3f} | "
-            f"**{rb.total_discounted:.2f}** | {rb.survival:.2f} | {track_sum:.2f} | {stab_sum:.2f} | {rb.terminal:.2f} |"
+            f"| {cell(profile_name)} | {format_report_value(diag.gamma)} | "
+            + " | ".join(config_values)
+            + " |"
         )
-    lines.append("")
-    lines.append("### Key Behavioral Findings")
-    lines.append("")
-    imp_g = default_diag.scenario_returns["Imperfect Recovery"].total_discounted
-    to_g = default_diag.scenario_returns["Conservative Drift to Timeout"].total_discounted
-    lf_g = default_diag.scenario_returns["High-Error Survival then Failure"].total_discounted
-    ec_g = default_diag.scenario_returns["Early Crash"].total_discounted
-    lines.append(
-        f"- **Slow success penalized heavily by cumulative tracking loss**: `Imperfect Recovery` achieves goal docking "
-        f"at $T=220$, yet cumulative tracking penalties erode most of the $+100$ terminal bonus (net $G = {imp_g:.2f}$)."
-    )
-    to_step_sum = to_g - default_diag.scenario_returns["Conservative Drift to Timeout"].terminal
-    to_relation = "worse than" if to_g < ec_g else "marginally above"
-    lines.append(
-        f"- **Timeout vs. early crash**: `Conservative Drift to Timeout` accumulates {to_step_sum:.2f} "
-        f"in discounted step penalties plus the heavily discounted timeout penalty ($\\gamma^{{299}}(-100) = "
-        f"{default_diag.scenario_returns['Conservative Drift to Timeout'].terminal:.2f}$), yielding $G = {to_g:.2f}$ — "
-        f"{to_relation} `Early Crash` ($G = {ec_g:.2f}$). Crucially, if the episode horizon is shorter or $\\gamma$ is lower "
-        f"so that timeout arrives sooner, `Timeout` quickly drops below `Early Crash`."
-    )
-    lines.append(
-        f"- **High-error survival vs. early crash**: `High-Error Survival then Failure` yields $G = {lf_g:.2f}$ vs. "
-        f"`Early Crash` $G = {ec_g:.2f}$ (margin = {lf_g - ec_g:+.2f}). When the policy faces large initial misalignment, "
-        f"trying and failing after 80 steps is rewarded nearly identically to or worse than terminating immediately."
-    )
-    lines.append("")
-    lines.append("![Behavioral archetype decomposition and profile comparison](02_scenario_returns_and_decomposition.png)")
-    lines.append("")
 
-    lines.append("## 3. How the Reward Parameters Interact")
-    lines.append("")
-    lines.append("Understanding individual weights in isolation is misleading because every behavioral decision is governed by coupled pairs:")
-    lines.append("")
-    lines.append("1. **`exponent` $\\times$ Tracking Weights (`w_lat`, `w_trailer`, `w_tractor`)**: "
-                 "Lower `exponent` (< 1) compresses the difference between small and large errors while multiplying the "
-                 "effective penalty everywhere on $(0, 1)$. Increasing `w_lat` with `exponent = 0.4` rapidly shrinks the "
-                 "positive-reward zone and lowers the early-crash threshold $u^*$, whereas with `exponent >= 1.0`, the "
-                 "same weight increase preserves a broad safe-exploration zone.")
-    lines.append("2. **`gamma` $\\times$ `r_failure` and `survival`**: "
-                 "The one-step early-crash barrier is $(1 - \\gamma)\\,r_{\\text{failure}}$. Increasing $\\gamma$ from 0.95 to 0.995 "
-                 "makes `r_failure` 10x weaker as a per-step deterrent against immediate termination, while simultaneously "
-                 "multiplying accumulated step penalties by the effective horizon $1/(1 - \\gamma)$ (20 steps vs. 200 steps). "
-                 "Therefore, a higher $\\gamma$ **requires** smaller tracking penalties or a higher `survival` bonus to prevent "
-                 "negative returns from overtaking `r_success`.")
-    lines.append("3. **`survival` $\\times$ `exponent`**: "
-                 "Adding `survival` shifts $r_{\\text{step}}$ uniformly upward without changing any tracking gradients. "
-                 "However, with `exponent = 0.4`, `survival` must be disproportionately large (e.g. `> 0.25`) to keep "
-                 "moderate errors positive, which in turn makes stalling (`Timeout`) more attractive unless `r_timeout` and `r_success` "
-                 "maintain a strong terminal gap.")
-    lines.append("4. **`w_lat` $\\times$ `w_hitch` and `w_action`**: "
-                 "`w_lat` uses $u^{p}$ while `w_hitch` and `w_action` use $u^2$. Consequently, at small/medium steering "
-                 "and hitch angles ($u < 0.4$), `w_action = 0.05` and `w_hitch = 0.2` are quadratic and easily dominated "
-                 "by `w_lat` when $p = 0.4$. Raising `exponent` toward 1.0 restores balance between path tracking and articulation damping.")
-    lines.append("5. **`r_success` $\\times$ `r_timeout` $\\times$ `gamma`**: "
-                 "The incentive to reach the goal rather than stall until timeout depends on $\\gamma^{T-1}(r_{\\text{success}} - r_{\\text{timeout}})$ "
-                 "relative to the extra tracking penalties incurred while maneuvering. When `gamma` is smaller or trajectories are long, "
-                 "the discounted terminal advantage shrinks, amplifying the risk of passive or early-aborting policies.")
-    lines.append("")
-    lines.append("![Pairwise interaction surfaces](03_pairwise_interaction_surfaces.png)")
-    lines.append("")
+    lines.extend([
+        "",
+        "## Profile metrics",
+        "",
+        "| Profile | " + " | ".join(metric_names) + " |",
+        "|---|" + "---:|" * len(metric_names),
+    ])
+    for profile_name, diag in diagnostics.items():
+        values = [format_report_value(getattr(diag, name)) for name in metric_names]
+        lines.append(f"| {cell(profile_name)} | " + " | ".join(values) + " |")
 
-    lines.append("## 4. Global Sensitivity & Two-Factor Interaction Matrix")
-    lines.append("")
-    lines.append(
-        "A two-level factorial sensitivity sweep was run across the 11 active parameters (`survival`, `w_lat`, `w_trailer`, "
-        "`w_tractor`, `exponent`, `w_hitch`, `w_action`, `r_success`, `r_failure`, `r_timeout`, `gamma`) around the default "
-        "configuration. Main effects measure single-parameter impact; pairwise interaction strength $|\\Delta^2|$ measures "
-        "non-additive coupling between two parameters."
-    )
-    lines.append("")
-    lines.append("### Top Main Effects on Crash Margin `[G(Imperfect Recovery) - G(Early Crash)]`")
-    lines.append("")
-    lines.append("| Parameter | Sweep Range | Main Effect (Low -> High) |")
-    lines.append("|---|---|---:|")
-    ranked_main = sorted(
-        zip(param_names, main_crash),
-        key=lambda item: abs(item[1]),
-        reverse=True,
-    )
-    param_ranges: dict[str, tuple[float, float]] = interaction_data["param_ranges"]
-    for pname, eff in ranked_main[:8]:
-        lo, hi = param_ranges[pname]
-        lines.append(f"| `{pname}` | [{lo}, {hi}] | {eff:+.2f} |")
-    lines.append("")
-    lines.append("### Strongest Two-Way Parameter Interactions")
-    lines.append("")
-    lines.append("| Metric | Parameter A | Parameter B | Interaction Strength |")
-    lines.append("|---|---|---|---:|")
-    for pa, pb, val in top_crash_pairs[:6]:
-        lines.append(f"| Crash Margin | `{pa}` | `{pb}` | {val:.2f} |")
-    for pa, pb, val in top_thresh_pairs[:4]:
-        lines.append(f"| Crash Error Threshold u* | `{pa}` | `{pb}` | {val:.3f} |")
-    lines.append("")
-    lines.append("![Global sensitivity and pairwise interaction matrix](04_interaction_matrix.png)")
-    lines.append("")
+    lines.extend([
+        "",
+        "## Scenario returns",
+        "",
+        "| Profile | Scenario | Outcome | Steps | Mean step reward | Min step reward | "
+        "Max step reward | Step reward std | Discounted return | Undiscounted return | "
+        "Survival | Lateral | Trailer | Tractor | Hitch | Action | Terminal |",
+        "|---|---|---|---:|" + "---:|" * 13,
+    ])
+    for profile_name, diag in diagnostics.items():
+        for scenario in scenarios:
+            result = diag.scenario_returns[scenario.name]
+            values = [
+                result.mean_step_reward,
+                result.min_step_reward,
+                result.max_step_reward,
+                result.step_reward_std,
+                result.total_discounted,
+                result.total_undiscounted,
+                result.survival,
+                result.lat,
+                result.trailer,
+                result.tractor,
+                result.hitch,
+                result.action,
+                result.terminal,
+            ]
+            formatted_values = [format_report_value(value) for value in values]
+            lines.append(
+                f"| {cell(profile_name)} | {cell(scenario.name)} | {cell(scenario.outcome)} | "
+                f"{len(scenario.steps)} | " + " | ".join(formatted_values) + " |"
+            )
 
-    lines.append("## 5. Candidate Profile Comparison & Design Takeaways")
-    lines.append("")
-    lines.append("| Profile | u_zero | u_crash (u*) | Zero-Return Horizon (u=0.35) | Break-Even vs. Crash (u=0.75) | Grad at u=0.05 | Small/Large Ratio | Invariants Passed |")
-    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|")
-    for pname, diag in diagnostics.items():
-        passed = sum(1 for v in diag.invariants.values() if v)
-        total_inv = len(diag.invariants)
-        lines.append(
-            f"| {pname} | {format_threshold(diag.u_zero)} | {format_threshold(diag.u_crash_threshold)} | "
-            f"{format_horizon(diag.zero_crossing_horizon_moderate)} | {format_horizon(diag.break_even_horizon_high)} | "
-            f"{diag.gradient_at_small_error:.2f} | {diag.small_to_large_ratio:.3f} | {passed}/{total_inv} |"
-        )
-    lines.append("")
-    lines.append("### Invariant Checklist by Profile")
-    lines.append("")
-    inv_names = list(default_diag.invariants.keys())
-    header = "| Behavioral Invariant | " + " | ".join(diagnostics.keys()) + " |"
-    sep = "|---|" + "|".join([":---:"] * len(diagnostics)) + "|"
-    lines.append(header)
-    lines.append(sep)
-    for inv in inv_names:
-        row = f"| {inv} | " + " | ".join("PASS" if diagnostics[p].invariants[inv] else "FAIL" for p in diagnostics) + " |"
-        lines.append(row)
-    lines.append("")
-    lines.append("![Horizon sensitivity and continuation advantage](05_horizon_and_termination_dynamics.png)")
-    lines.append("")
+    invariant_names = list(dict.fromkeys(
+        name for diag in diagnostics.values() for name in diag.invariants
+    ))
+    lines.extend([
+        "",
+        "## Invariant results",
+        "",
+        "| Invariant | " + " | ".join(cell(name) for name in profile_names) + " |",
+        "|---|" + "---:|" * len(profile_names),
+    ])
+    for invariant in invariant_names:
+        results = [
+            str(diagnostics[name].invariants.get(invariant, ""))
+            for name in profile_names
+        ]
+        lines.append(f"| {cell(invariant)} | " + " | ".join(results) + " |")
 
-    lines.append("## 6. Critique of the Pure Analytical Model")
-    lines.append("")
-    lines.append(
-        "Because this study deliberately uses a pure analytical model without simulator rollouts or DRL training, "
-        "its conclusions must be interpreted with the following methodological limitations in mind:"
-    )
-    lines.append("")
-    lines.append(
-        "1. **Kinematic decoupling in uniform-error and synthetic scenarios**: In the real `TruckBackerUpperEnv` dynamics, "
-        "`e_lat`, `e_trailer`, `e_tractor`, `hitch_angle`, and steering `a` are coupled through nonlinear ODE integration. "
-        "Varying a uniform error fraction $u$ or constructing closed-form trajectories can probe combinations that are "
-        "kinematically transient or unreachable in real maneuvers."
-    )
-    lines.append(
-        "2. **Static trajectories vs. closed-loop optimal policies**: Evaluating fixed trajectories tells us how a given "
-        "behavior is scored, not what new exploiting behavior an optimizer might discover (e.g., weaving, lingering near "
-        "the goal without docking if `survival` is set too high, or intentionally triggering `out_of_bounds` vs. `jackknife`)."
-    )
-    lines.append(
-        "3. **Absence of DRL optimization dynamics**: PPO and DDPG are sensitive to reward scale, return variance, "
-        "critic bootstrapping bias, and advantage normalization. Two reward functions that are identical up to a positive "
-        "scaling factor $k$ produce the exact same analytical rankings and invariants here, yet can behave very differently "
-        "during neural network gradient updates (e.g. value clipping, target critic lag, or gradient explosion)."
-    )
-    lines.append(
-        "4. **Exploration horizon mismatch**: Early in training, an unlearned policy survives only 10-30 steps on average. "
-        "At that stage, the agent mostly observes per-step penalties and terminal `r_failure` without ever seeing `r_success`. "
-        "An analytical break-even curve against `r_success` assumes the agent already believes success is reachable."
-    )
-    lines.append(
-        "5. **Lack of state-progress shaping**: `TruckMDP.reward` contains no potential-based progress term toward the goal "
-        "(such as arc-length advancement along `path` or change in `min_dist_goal`). This analytical model measures the "
-        "existing `RewardConfig` space and therefore does not capture structural improvements achievable by modifying the "
-        "reward formula itself."
-    )
-    lines.append("")
-    lines.append("### Recommended Next Validation Step")
-    lines.append(
-        "Use this analytical report to shortlist 2-3 candidate `RewardConfig` profiles whose invariants all pass "
-        "(notably `Balanced Linear` or `Linear Error`), then validate those candidates directly against short PPO/DDPG "
-        "diagnostic runs on the RL branches by tracking episode length, failure mode distribution, and value-loss stability."
-    )
-    lines.append("")
+    reference_profile = interaction_data["reference_profile"]
+    reference_gamma = interaction_data["reference_gamma"]
+    lines.extend([
+        "",
+        "## Parameter sweep results",
+        "",
+        f"Reference profile: {cell(reference_profile)}",
+        f"Reference gamma: {cell(reference_gamma)}",
+        f"Maximum reward consistency difference: {format_report_value(consistency_diff)}",
+        "",
+        "| Metric | Parameter | Low | High | Effect |",
+        "|---|---|---:|---:|---:|",
+    ])
+    param_names = interaction_data["param_names"]
+    param_ranges = interaction_data["param_ranges"]
+    main_effects = interaction_data["main_effects"]
+    for metric, effects in main_effects.items():
+        for index, parameter in enumerate(param_names):
+            low, high = param_ranges[parameter]
+            lines.append(
+                f"| {cell(metric)} | {cell(parameter)} | {format_report_value(low)} | "
+                f"{format_report_value(high)} | {format_report_value(float(effects[index]))} |"
+            )
 
-    output_path.write_text("\n".join(lines), encoding="utf-8")
+    lines.extend([
+        "",
+        "## Pairwise interaction values",
+        "",
+        "| Metric | Parameter A | Parameter B | Value |",
+        "|---|---|---|---:|",
+    ])
+    for metric, pairs in interaction_data["top_pairs"].items():
+        for parameter_a, parameter_b, value in pairs:
+            lines.append(
+                f"| {cell(metric)} | {cell(parameter_a)} | {cell(parameter_b)} | "
+                f"{format_report_value(value)} |"
+            )
+
+    images = sorted(output_path.parent.glob("*.png"))
+    if images:
+        lines.extend(["", "## Figures", ""])
+        lines.extend(f"- [{image.name}]({image.name}) \n![{image.name}]({image.name})" for image in images)
+
+    output_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def run_analysis(output_dir: Path) -> Path:
+def run_analysis(
+    output_dir: Path,
+    report_name: str,
+    profiles: dict[str, tuple[RewardConfig, float]] | None = None,
+) -> Path:
+    output_dir = output_dir / report_name
     output_dir.mkdir(parents=True, exist_ok=True)
     scenarios = build_analytical_scenarios()
-    profiles = build_candidate_profiles()
+    if profiles is None:
+        profiles = build_candidate_profiles()
+    if not profiles:
+        raise ValueError("At least one reward profile is required.")
 
-    default_cfg, default_gamma = profiles["Default (p=0.4)"]
-    consistency_diff = verify_consistency_with_truck_mdp(default_cfg, default_gamma)
+    reference_name, (reference_cfg, reference_gamma) = next(iter(profiles.items()))
+    consistency_diff = verify_consistency_with_truck_mdp(reference_cfg, reference_gamma)
 
     diagnostics = {
         name: analyze_profile(name, cfg, gamma, scenarios)
         for name, (cfg, gamma) in profiles.items()
     }
-    interaction_data = compute_pairwise_interaction_analysis(scenarios)
+    interaction_data = compute_pairwise_interaction_analysis(
+        scenarios,
+        baseline_cfg=reference_cfg,
+        baseline_gamma=reference_gamma,
+        reference_profile=reference_name,
+    )
 
     plot_step_anatomy_and_exponent(
         output_dir / "01_per_step_anatomy_and_exponent.png",
-        default_cfg,
-        default_gamma,
+        reference_cfg,
+        reference_gamma,
     )
     plot_scenario_returns_and_decomposition(
         output_dir / "02_scenario_returns_and_decomposition.png",
@@ -1233,8 +1141,9 @@ def run_analysis(output_dir: Path) -> Path:
     )
     plot_pairwise_interaction_surfaces(
         output_dir / "03_pairwise_interaction_surfaces.png",
-        default_cfg,
+        reference_cfg,
         scenarios,
+        reference_gamma,
     )
     plot_interaction_matrix(
         output_dir / "04_interaction_matrix.png",
@@ -1245,7 +1154,7 @@ def run_analysis(output_dir: Path) -> Path:
         profiles,
     )
 
-    report_path = output_dir / "reward_behavior_report.md"
+    report_path = output_dir / f"{report_name}.md"
     generate_markdown_report(
         report_path,
         diagnostics,
@@ -1267,12 +1176,17 @@ def parse_args() -> argparse.Namespace:
         default=default_out,
         help="Directory where plots and the Markdown report will be saved.",
     )
+    parser.add_argument(
+        "--name",
+        default="reward_behavior_report",
+        help="Name of the generated Markdown report file.",
+    )
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
-    report_path = run_analysis(args.output_dir)
+    report_path = run_analysis(args.output_dir, args.name)
     print(f"Analytical report generated at: {report_path}")
 
 
