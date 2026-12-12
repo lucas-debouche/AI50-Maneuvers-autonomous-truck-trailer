@@ -13,9 +13,10 @@ import torch
 
 import gym_truck_backerupper  # noqa: F401  (registers TruckBackerUpper-v0)
 from gym_truck_backerupper.mdp.wrap_env import GymBackerUpperBackend, TruckMDPEnv
+from gym_truck_backerupper.metrics.model.training_run_episode_metrics import TrainingRunEpisodeMetrics, TrainingRunMetrics
+from gym_truck_backerupper.metrics.metrics_writer import save_episode_metrics, save_training_episode_metrics, save_training_run_params
 
 from .ddpg import DDPGAgent
-from .metrics_writer import save_episode_metrics
 from .replay_buffer import ReplayBuffer
 
 # ((x0, y0, heading_deg), (xg, yg, heading_deg)) -- same convention as manual_control_pygame.py
@@ -121,25 +122,48 @@ def main():
     out_dir = os.path.join("runs", args.run_name); 
     os.makedirs(out_dir, exist_ok=True)
     metrics_path = Path(out_dir) / "metrics.csv"
+    params_path = Path(out_dir) / "params.json"
+
+    save_training_run_params(params_path, args.__dict__)
+
+    training_run = TrainingRunMetrics(
+        run_name=args.run_name,
+        training_episodes=[]
+    )
 
     total_steps, best_r = 0, -1.0
     for ep in range(1, args.episodes + 1):
         frac = min(1.0, total_steps / args.sigma_decay_steps)
         sigma = args.sigma_start + frac * (args.sigma_end - args.sigma_start)
 
-        R, loss, ok, stop_reason, prec, stab, total_steps, qs = run_episode(env, agent, buffer, sigma, total_steps,
+        R, loss, ok, stop_reason, prec, stab, new_total_steps, qs = run_episode(env, agent, buffer, sigma, total_steps,
                                                            args.warmup, args.batch_size,
                                                            first_seed=args.seed if ep == 1 else None)
 
-        save_episode_metrics(
-            metrics_path,
-            episode_id=ep,
+        steps_nb = new_total_steps - total_steps
+        total_steps = new_total_steps
+
+        episode_metrics = TrainingRunEpisodeMetrics(
+            ep_id=ep,
             reward=R,
             loss=loss,
             success=ok,
             stop_reason=stop_reason,
             precision=prec,
             stability=stab,
+            steps_nb=steps_nb,
+            total_steps=total_steps,
+            steps_metrics=None
+        )
+
+        training_run.training_episodes.append(
+            episode_metrics
+        )
+
+        save_training_episode_metrics(
+            metrics_path,
+            episode=episode_metrics,
+            save_steps=False
         )
         print(f"ep {ep:4d} | steps {total_steps:7d} | R {R:9.1f} | loss {loss:8.3f} | "
               f"success {ok} | stop reason: {stop_reason} | |e_lat| {prec:5.2f} m | sigma {sigma:.2f}")

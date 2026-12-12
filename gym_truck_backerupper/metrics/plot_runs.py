@@ -2,7 +2,7 @@
 # It visualizes the training and evaluation metrics for each run, allowing for easy comparison of performance across different configurations.
 
 from collections import Counter
-from gym_truck_backerupper.metrics.model import TrainingRunMetrics
+from gym_truck_backerupper.metrics.model.training_run_metrics import TrainingRunMetrics
 from pathlib import Path
 
 import matplotlib.pyplot as plt
