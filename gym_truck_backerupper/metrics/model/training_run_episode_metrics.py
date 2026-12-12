@@ -1,7 +1,7 @@
 from dataclasses import fields
 from typing import Optional
 
-from gym_truck_backerupper.metrics.objects import TrainingEpisodeStepMetrics
+from gym_truck_backerupper.metrics.model.episode_step import TrainingEpisodeStepMetrics
 
 
 # A class to represent the overall metrics for a single training episode

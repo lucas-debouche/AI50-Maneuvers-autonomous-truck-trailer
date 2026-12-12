@@ -12,9 +12,10 @@ import numpy as np
 import torch
 
 import gym_truck_backerupper  # noqa: F401  (registers TruckBackerUpper-v0)
-from gym_truck_backerupper.mdp.wrap_env import GymBackerUpperBackend, TruckMDPEnv
-from gym_truck_backerupper.metrics.model.training_run_episode_metrics import TrainingRunEpisodeMetrics, TrainingRunMetrics
-from gym_truck_backerupper.metrics.metrics_writer import save_episode_metrics, save_training_episode_metrics, save_training_run_params
+from mdp.wrap_env import GymBackerUpperBackend, TruckMDPEnv
+from metrics.model.training_run_episode_metrics import TrainingRunEpisodeMetrics
+from metrics.model.training_run_metrics import TrainingRunMetrics
+from metrics.metrics_writer import save_training_episode_metrics, save_training_run_params
 
 from .ddpg import DDPGAgent
 from .replay_buffer import ReplayBuffer
