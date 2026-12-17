@@ -13,26 +13,40 @@ import torch
 
 import gym_truck_backerupper  # noqa: F401  (registers TruckBackerUpper-v0)
 from mdp.wrap_env import GymBackerUpperBackend, TruckMDPEnv
+from mdp.truck_mdp import ObsConfig
 from metrics.model.training_run_episode_metrics import TrainingRunEpisodeMetrics
 from metrics.model.training_run_metrics import TrainingRunMetrics
 from metrics.metrics_writer import save_training_episode_metrics, save_training_run_params
+from train.imitation_learning.course_utils import COURSES
 
 from .ddpg import DDPGAgent
 from .replay_buffer import ReplayBuffer
 
-# ((x0, y0, heading_deg), (xg, yg, heading_deg)) -- same convention as manual_control_pygame.py
-COURSES = {
-    "straight": ((28.0, 0.0, 180.0), (-28.0, 0.0, 180.0)),
-    "turn": ((28.0, -18.0, 180.0), (-8.0, 22.0, 90.0)),
-    "scurve": ((30.0, -16.0, 180.0), (-30.0, 16.0, 180.0)),
-    "random": None,  # simulator draws random start/goal (generalisation test)
-}
-LAT_SCALE = 5.0  # same as ObsConfig.lat_scale, used to un-normalize obs[2]
+
+COURSES.append(("random", [], [])) # simulator draws random start/goal (generalisation test)
+LAT_SCALE = ObsConfig().lat_scale
+
+
+def _get_course(course_name):
+    if course_name == "straight":
+        return COURSES[0][1:3]
+    elif course_name == "turn":
+        return COURSES[1][1:3]
+    elif course_name == "scurve":
+        return COURSES[2][1:3]
+    elif course_name == "circle":
+        return COURSES[3][1:3]
+    elif course_name == "random":
+        return COURSES[-1][1:3]
+    else:
+        raise ValueError(f"Unknown course name: {course_name}")
+
 
 
 def make_env(course_name, velocity) -> TruckMDPEnv:
     raw = gym.make("TruckBackerUpper-v0")
-    backend = GymBackerUpperBackend(raw, velocity=velocity, course=COURSES[course_name])
+    course = _get_course(course_name)
+    backend = GymBackerUpperBackend(raw, velocity=velocity, course=course)
     return TruckMDPEnv(backend)
 
 
@@ -43,6 +57,7 @@ def run_episode(env: TruckMDPEnv, agent: DDPGAgent, buffer: ReplayBuffer, sigma,
     obs, _ = env.reset(seed=first_seed)
     ep_reward, losses, lat_errs, steer, terminated, truncated = 0.0, [], [], [obs[4]], False, False
     info, done = {}, False
+    
     while not done:
         if train and total_steps < warmup:
             action = env.action_space.sample()          # pure exploration at the start
@@ -76,7 +91,7 @@ def run_episode(env: TruckMDPEnv, agent: DDPGAgent, buffer: ReplayBuffer, sigma,
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--course", choices=COURSES, default="straight")
+    p.add_argument("--course", default="straight")
     p.add_argument("--velocity", type=float, default=-2.012, help="<0 reverse, >0 forward")
     p.add_argument("--episodes", type=int, default=500)
     p.add_argument("--warmup", type=int, default=5000)
