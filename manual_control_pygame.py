@@ -7,6 +7,7 @@ Controls:
   1 : straight line
   2 : circular trajectory
   3 : S-shaped trajectory
+  4 : roundabout
   R : reset current track
   F : forward / reverse
   Esc/Q : quit
@@ -25,8 +26,17 @@ import numpy as np
 import pygame
 
 from gym_truck_backerupper.mdp.wrap_env import GymBackerUpperBackend, TruckMDPEnv
-from course_utils import start_course
-from render_utils import W, H, world_to_screen, draw_path, draw_dock, draw_body, draw_hitch_link, HITCH_GAP
+from gym_truck_backerupper.train.imitation_learning.course_utils import start_course
+from gym_truck_backerupper.train.imitation_learning.render_utils import (
+    H,
+    HITCH_GAP,
+    W,
+    draw_body,
+    draw_dock,
+    draw_hitch_link,
+    draw_path,
+    world_to_screen,
+)
 
 FPS = 60
 PHYS_STEPS_PER_FRAME = 1
@@ -250,6 +260,16 @@ def main():
                     done = False
                     reached_goal = False
 
+                elif event.key in (pygame.K_4, pygame.K_KP4):
+                    course_idx = 3
+                    course_name, obs, info = start_course(
+                        env, backend, course_idx, forward
+                    )
+                    steer = 0.0
+                    total_reward = 0.0
+                    done = False
+                    reached_goal = False
+
         keys = pygame.key.get_pressed()
         if keys[pygame.K_LEFT] or keys[pygame.K_a]:
             steer -= STEER_RATE * dt
@@ -346,7 +366,7 @@ def main():
             f"hitbox→dock now {dock_now:.2f} m (best {min_d:.2f}) | angle {min_psi_deg:+.1f} deg "
             f"(touch <= {sim.dock_touch_tol:.2f} m | goal <= {sim.goal_dist_tol:.2f} m / "
             f"{math.degrees(sim.goal_heading_tol):.0f} deg)",
-            "1/2/3 tracks | arrows steer | R reset | F fwd/rev | Q quit",
+            "1/2/3/4 tracks | arrows steer | R reset | F fwd/rev | Q quit",
             "E start recording | V validate (goal only) | X abandon",
         ]
         if recording:

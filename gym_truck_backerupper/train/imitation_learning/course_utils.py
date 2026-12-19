@@ -4,6 +4,7 @@ COURSES = [
     ("1 Straight line", [28.0, 0.0, 180.0], [-28.0, 0.0, 180.0]),
     ("2 Circular", [28.0, -20.0, 180.0], [2.0, 22.0, 90.0]),
     ("3 S-shaped", [28.0, -8.0, 180.0], [-29.0, 8.0, 180.0]),
+    ("4 Roundabout", [6.72, -10.0, 90.0], [20.43, -13.72, 0.0]),
 ]
 
 DEFAULT_SPEED = 0.35
@@ -20,7 +21,7 @@ def apply_easy_params(sim, forward: bool):
     sim.dock_touch_tol = 0.12
     sim.dock_active_half_width = 6.0
     # More time for slow manual demos (~60 m paths at 0.35 m/s need >160 s)
-    sim.t_final = 360.0
+    sim.t_final = 500.0
     sim.num_steps = int((sim.t_final - sim.t0) / sim.dt) + 1
     sim.manual_velocity(DEFAULT_SPEED if forward else -DEFAULT_SPEED)
     sim.manual_offset(0.0, 0.0, 0.0)

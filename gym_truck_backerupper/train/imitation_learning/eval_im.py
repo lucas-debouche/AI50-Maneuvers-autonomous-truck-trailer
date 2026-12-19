@@ -24,7 +24,7 @@ font = pygame.font.SysFont("consolas", 24)
 sim = backend.sim
 
 for course_idx in range(len(COURSES)):
-    name, obs, info = start_course(env, backend, course_idx, forward=True)
+    name, obs, info = start_course(env, backend, course_idx, forward= True)
     done = False
     total_reward = 0.0
 
