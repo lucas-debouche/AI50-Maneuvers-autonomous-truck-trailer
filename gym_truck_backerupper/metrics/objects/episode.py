@@ -8,7 +8,6 @@ class TrainingEpisodeMetrics:
     loss: float
     
     was_success: bool
-    cause_of_failure: str
     
     precision: float
     stability: float
