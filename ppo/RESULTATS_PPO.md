@@ -1,155 +1,149 @@
-# AI50 — Suivi des résultats PPO
+# AI50 — PPO: experimental results and final reproducible setup
 
-**Projet :** Autonomous Truck-Trailer Maneuvering using Deep Reinforcement Learning  
-**Algorithme :** Proximal Policy Optimization (PPO) — Stable-Baselines3  
-**Environnement :** `TruckMDPEnv` / `gym-truck-backerupper`  
-**Dernière mise à jour :** 16 décembre 2026
+**Project:** Autonomous truck–trailer maneuvers (UTBM AI50)
 
-## 1. Bilan des manœuvres
+**Method:** Proximal Policy Optimization (PPO), Stable-Baselines3
 
-| Manœuvre | Direction | Statut | Meilleur entraînement |
-|---|---|---|---|
-| Straight | Forward (+2.012 m/s) | ✅ Réussie | PPO baseline — 5k |
-| Straight | Backward (−2.012 m/s) | ✅ Réussie | PPO baseline — 200k |
-| Turn | Backward (−2.012 m/s) | ✅ Réussie | PPO Option A — 120k |
-| Turn | Forward (+2.012 m/s) | ❌ Non réussie | PPO baseline — 50k |
-| S-Curve | Forward (+2.012 m/s) | ❌ Non réussie | PPO baseline — 5k |
-| S-Curve | Backward (−2.012 m/s) | ⏳ À entraîner | — |
+**Environment:** `TruckBackerUpper-v0` through the shared `GymBackerUpperBackend` and `TruckMDPEnv`
 
-**3 manœuvres sur 6 réussies avec PPO entraîné uniquement par Reinforcement Learning, sur les scénarios fixes évalués.**
+**Updated:** 19 December 2026
 
----
+**Scope:** fixed-course, deterministic evaluation. **These results do not establish robustness to different initial conditions.**
 
-## 2. Straight Forward — Réussie
+## 1. Executive summary
 
-**Configuration**
-- Trajectoire : `(28, 0, 180°) → (−28, 0, 180°)`
-- Vitesse : +2.012 m/s
-- Entraînement : 5 000 timesteps (budget demandé)
-- Algorithme : PPO standard
-- Reward : MDP original
+PPO trained **from scratch using reinforcement learning only** achieved at least one successful deterministic evaluation on **all six** prescribed combinations of trajectory (`straight`, `turn`, `scurve`) and direction (forward / backward). No DDPG demonstrations, behavioral cloning, DAgger, or curriculum were used to train the final PPO models.
 
-**Meilleurs résultats**
-- Success rate : 100 % sur le scénario fixe
-- Reward : +124.32
-- Steps : 249
-- Distance finale au but : 1.454 m
-- Erreur finale d'orientation : 0.44°
-- Erreur latérale moyenne : 0.025 m
+The initial small-network PPO configuration worked on both straight courses but failed on curved courses within the tested budgets. A second configuration, named **Option A**, learned all four curved courses. Because multiple hyperparameters changed simultaneously, we **cannot attribute the improvement to any one parameter**.
 
-**Checkpoint**
-`ppo/runs/ppo_straight_forward_smoke_5k/best.zip`
+## 2. Shared MDP and task definition
 
-**Conclusion :** PPO apprend rapidement à suivre une ligne droite en marche avant avec une excellente précision latérale.
+The training scripts instantiate the same shared MDP wrapper:
 
----
+```python
+from gym_truck_backerupper.mdp.wrap_env import GymBackerUpperBackend, TruckMDPEnv
 
-## 3. Straight Backward — Réussie
+raw = gym.make("TruckBackerUpper-v0")
+backend = GymBackerUpperBackend(raw, velocity=velocity, course=COURSES[course_name])
+env = TruckMDPEnv(backend)
+```
 
-**Configuration**
-- Trajectoire : `(28, 0, 180°) → (−28, 0, 180°)`
-- Vitesse : −2.012 m/s
-- Entraînement : 200 000 timesteps
-- Learning rate : 3e-4
-- `n_steps` : 512
-- `n_epochs` : 4
-- Seed : 42
-- Reward : MDP original
+- **Observation space:** 15 values provided by `TruckMDPEnv`.
+- **Action space:** normalized steering action corresponding to approximately ±45° physical steering.
+- **Speed:** +2.012 m/s for forward, −2.012 m/s for backward.
+- **Reward, dynamics, and termination:** defaults of the shared MDP / simulator; no custom reward in final Option A scripts.
+- **Courses:**
+  - `straight`: `(28, 0, 180°) → (−28, 0, 180°)`
+  - `turn`: `(28, −18, 180°) → (−8, 22, 90°)`
+  - `scurve`: `(30, −16, 180°) → (−30, 16, 180°)`
 
-**Meilleurs résultats**
-- Success rate : 100 % sur le scénario fixe
-- Reward : +122.67
-- Steps : 335
-- Distance finale au but : 0.562 m
-- Erreur finale d'orientation : 7.76°
-- Erreur latérale moyenne : 0.390 m
+This confirms the import and construction path used by PPO. For a strict PPO–DDPG comparison, verify that both runs used the **same MDP commit/version**, reward settings, trajectories, and evaluation code.
 
-**Checkpoint**
-`ppo/runs/ppo_v2_straight_backward_200k/best.zip`
+## 3. PPO configurations
 
-**Conclusion :** PPO réussit la marche arrière en ligne droite et maintient la remorque près de la trajectoire de référence.
+| Hyperparameter | Initial PPO | Option A (curved maneuvers) |
+|---|---|---|
+| Actor/Critic networks | 64 × 64 | 256 × 256 |
+| Hidden activation | Tanh | ReLU |
+| Learning rate | `3e-4` | `1e-4` |
+| `n_steps` | 512 | 2048 |
+| Batch size | 64 | 256 |
+| `n_epochs` | 4 | 10 |
+| Initial `log_std` | −2.0 | −1.0 |
+| Reward | Shared MDP default | Shared MDP default |
+| Training initialization | From scratch | From scratch |
 
----
+**Option A experiment settings:** `gamma=0.99`, `gae_lambda=0.95`, `clip_range=0.2`, training seed `3`, 120,000 requested timesteps, and a fixed deterministic evaluation using seed `42` every 10,000 timesteps. The baseline and Option A results were obtained with different settings and budgets: this is not a one-parameter-at-a-time comparison.
 
-## 4. Turn Backward — Réussie avec PPO seul
+## 4. Final successful maneuvers (fixed deterministic evaluation)
 
-**Configuration**
-- Trajectoire : `(28, −18, 180°) → (−8, 22, 90°)`
-- Vitesse : −2.012 m/s
-- Algorithme : PPO (Stable-Baselines3)
-- Initialisation : aléatoire, sans modèle préentraîné
-- Reward : MDP original
-- Réseau : 256 × 256, activation ReLU
-- Learning rate : 1e-4
-- `n_steps` : 2048
-- Batch size : 256
-- `n_epochs` : 10
-- `log_std_init` : −1.0
-- Seed d'entraînement : 3
-- Budget : 120 000 timesteps
+| Maneuver | PPO configuration | Reward | Steps | Mean lateral error | Goal distance | Final heading error | Dock distance | Result |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| Straight Forward | Initial PPO | +124.32 | 249 | 0.025 m | 1.454 m | 0.44° | — | Success |
+| Straight Backward | Initial PPO | +122.67 | 335 | 0.390 m | 0.562 m | 7.76° | — | Success |
+| Turn Forward | Option A | +107.02 | 368 | 0.609 m | 0.019 m | 6.75° | 0.018 m | Success |
+| Turn Backward | Option A | +94.54 | 460 | 1.029 m | 0.594 m | 8.47° | 0.007 m | Success |
+| S-Curve Forward | Option A | +90.50 | 409 | 1.095 m | 0.781 m | 2.59° | 0.112 m | Success |
+| S-Curve Backward | Option A | +71.44 | 547 | 1.290 m | 0.473 m | 19.11° | 0.041 m | Success |
 
-**Résultats d'entraînement**
-- 426 épisodes
-- 49 épisodes réussis
-- Taux de réussite global d'entraînement : 11.5 %
-- Première réussite d'évaluation déterministe : 110k timesteps
-- Meilleur checkpoint sélectionné : 110k timesteps
+**Interpretation:** Six of six scenario/checkpoint combinations had successful deterministic rollouts. Three repeated deterministic runs of an unchanged scenario yield the same result and **must not** be interpreted as three independent robustness tests. The S-Curve Backward final heading error (19.11°) is close to the simulator's 20° success threshold.
 
-**Évaluation du meilleur checkpoint**
-- Success rate : 100 % sur 3 répétitions du scénario fixe
-- Reward : +94.54
-- Steps : 460
-- Distance finale au but : 0.594 m
-- Distance au quai : 0.007 m
-- Erreur finale d'orientation : 8.47°
-- Erreur latérale moyenne : 1.029 m
-- Variation moyenne du braquage : 0.0035 (normalisée)
-- Cause de terminaison : `success`
+### Trained PPO checkpoints
 
-**Checkpoints**
-- Meilleur : `ppo/runs/ppo_turn_backward_option_a_120k/best.zip`
-- Dernier : `ppo/runs/ppo_turn_backward_option_a_120k/last.zip`
-
-**Données enregistrées**
-- `params.json`
-- `eval_history.csv`
-- `train.monitor.csv`
-- `best_diagnostics.csv`
-
-**Conclusion :** après plusieurs expériences sans réussite, une configuration PPO avec un réseau plus large et des hyperparamètres adaptés a permis de résoudre le virage complet en marche arrière, sans DDPG ni imitation.
-
----
-
-## 5. Expériences complémentaires
-
-| Expérience | Résultat principal |
+| Maneuver | Best model path |
 |---|---|
-| PPO Turn Backward baseline — 200k | 0 % de réussite |
-| PPO Turn Backward Reward V2 — 50k | 0 % |
-| PPO Turn Backward Reward V3 — 50k | 0 % |
-| PPO Turn Backward exploration élevée — 50k | 0 % |
-| PPO Turn Forward baseline — 50k | 0 % |
-| PPO Turn Forward à 1.0 m/s — 50k | 0 % |
-| PPO S-Curve Forward — 5k | 0 % |
-| PPO + BC sur Turn Backward | Échec, progression jusqu'à 60.55 m |
-| PPO + BC + DAgger sur Turn Backward | Réussite, 451 steps, reward +114.07 |
+| Straight Forward | `ppo/runs/ppo_straight_forward_smoke_5k/best.zip` |
+| Straight Backward | `ppo/runs/ppo_v2_straight_backward_200k/best.zip` |
+| Turn Forward | `ppo/runs/ppo_turn_forward_option_a_120k/best.zip` |
+| Turn Backward | `ppo/runs/ppo_turn_backward_option_a_120k/best.zip` |
+| S-Curve Forward | `ppo/runs/ppo_scurve_forward_option_a_120k/best.zip` |
+| S-Curve Backward | `ppo/runs/ppo_scurve_backward_option_a_120k/best.zip` |
 
-**Important :** PPO + BC + DAgger est une expérience hybride d'imitation supervisée. Sa réussite ne doit pas être comptabilisée comme une réussite de PPO entraîné uniquement par RL.
+**Model checkpoints:** The best checkpoint for each maneuver is saved under `ppo/runs/` and can be evaluated using `evaluate_ppo.py`. Pretrained checkpoints are provided separately from the source code.
 
----
+## 5. Option A training history
 
-## 6. Limites actuelles
+| Maneuver | Requested steps | First successful deterministic evaluation | Best saved checkpoint (step, reward) | Successful training episodes |
+|---|---:|---:|---:|---:|
+| Turn Backward | 120,000 | 110k | 110k, reward +94.54 | 49 / 426 (11.5%) |
+| S-Curve Forward | 120,000 | 100k | 120k, reward +90.50 | 64 / 706 (9.1%) |
+| Turn Forward | 120,000 | 70k | 120k, reward +107.02 | 69 / 450 (15.3%) |
+| S-Curve Backward | 120,000 | 120k | 120k, reward +71.44 | 15 / 779 (1.9%) |
 
-- Les évaluations déterministes répétées sur une même configuration ne constituent pas des tests indépendants de généralisation.
-- La robustesse aux perturbations initiales et aux autres seeds d'évaluation reste à mesurer.
-- Les algorithmes PPO et DDPG doivent être comparés selon un protocole commun.
-- L'erreur latérale moyenne du modèle `Turn Backward` peut encore être améliorée.
-- La configuration PPO Option A modifie plusieurs hyperparamètres simultanément ; leur contribution individuelle n'est pas encore isolée.
+**How to read these results:**
+- **Turn Forward:** The 70k evaluation succeeded, the 80k and 90k evaluations failed, and the 100k–120k evaluations succeeded. Continued training can change a previously successful policy; saving intermediate best checkpoints is therefore important.
+- **S-Curve Backward:** The fixed evaluation succeeded at 120k. Its 110k evaluation reached the dock area but ended with `dock_miss`. It is a confirmed success on the fixed scenario, although robustness remains untested.
+- **Training success counts** include all episodes from early training through the end, while the policy is changing. They are **not** the final checkpoint’s success probability.
 
-## 7. Prochaines étapes
+## 6. Earlier trials and failed approaches
 
-1. Vérifier la robustesse des trois manœuvres réussies.
-2. Tester PPO Option A sur Turn Forward.
-3. Entraîner PPO sur S-Curve Forward et Backward.
-4. Comparer PPO et DDPG sur les mêmes critères : succès, reward, précision, stabilité et nombre de transitions.
-5. Conserver les meilleurs checkpoints et métriques pour le rapport AI50.
+| Trial | Outcome and lesson |
+|---|---|
+| Initial PPO — Straight Forward (~5k) | Successful on fixed scenario. |
+| Initial PPO — Straight Backward (200k) | Successful; best checkpoint from the run. |
+| Initial PPO — Turn Backward (200k) | No successful training episodes (0 / 1069); fixed deterministic evaluation failed. |
+| PPO Turn Backward with alternate reward shaping (50k trials) | Not successful in tested budgets. These are exploratory reward variants, **not** the final shared-reward configuration. |
+| PPO Turn Backward with increased exploration (50k) | Not successful; altering initial exploration alone did not solve the course in this trial. |
+| Initial PPO — Turn Forward (50k) | Failed fixed evaluation. |
+| Turn Forward at a lower forward speed (50k) | Failed fixed evaluation. |
+| Initial PPO — S-Curve Forward (~5k) | Failed fixed evaluation; very limited training budget. |
+| Proposed geometric curriculum | Validated intermediate start points at 10%, 20%, 30% of Turn Backward reference, but **did not use curriculum to train final models**. |
+| PPO-network initialization with DDPG demonstrations (BC, then DAgger) | Separate supervised/imitation experiments; a DAgger model succeeded. **Not PPO-only RL and excluded from final PPO success claims.** |
+
+Failed results are meaningful within their budgets and settings; they do not prove the initial PPO architecture is intrinsically unable to learn these tasks.
+
+## 7. Reproducibility
+
+**General training script (final location):** `ppo/train_ppo_option_a.py` (shared MDP, Option A parameters, starts from scratch). Example:
+
+```powershell
+python -m ppo.train_ppo_option_a --course turn --velocity 2.012 --timesteps 120000 --eval-every 10000 --seed 3 --run-name ppo_turn_forward_reproduction
+```
+
+To reproduce other Option A experiments, select the desired course (`turn` or `scurve`) and driving direction using `--course` and `--velocity`.
+
+The straight maneuvers were trained using the initial PPO configuration, while the four curved maneuvers were trained using Option A.
+
+**Evaluation example:**
+
+```powershell
+python ppo/evaluate_ppo.py --model ppo/runs/ppo_turn_forward_option_a_120k/best.zip --course turn --velocity 2.012 --episodes 3 --output ppo/runs/ppo_turn_forward_option_a_120k/best_diagnostics.csv
+```
+
+Verify the versions of Python, Gym/Gymnasium, Stable-Baselines3, and the MDP commit for full reproducibility.
+
+## 8. Future evaluation and improvements
+
+1. Evaluate robustness using varied feasible initial poses, heading perturbations, noise, and/or multiple independent training seeds; report success rates with a clear test protocol.
+2. Compare PPO and DDPG fairly on the same MDP revision, task and seed sets, episode limits, and metrics (success, reward, goal position and orientation, mean lateral error, steering smoothness, sample efficiency).
+3. Assess whether S-Curve Backward needs fine-tuning: 1.290 m mean lateral error and a final orientation of 19.11° leave limited margin.
+
+## 9. PPO deliverables
+
+- `ppo/train_ppo.py`: original baseline trainer (straight-course results and baseline reproduction).
+- `ppo/train_ppo_option_a.py`: generalized Option A trainer for the final curved-course configuration.
+- `ppo/evaluate_ppo.py`: deterministic evaluation and metric export.
+- `ppo/README.md`: installation, training, and evaluation instructions.
+- `ppo/requirements.txt`: PPO dependencies.
+- `ppo/RESULTATS_PPO.md`: experimental summary and measured results (this file).
+- Six `best.zip` checkpoints: trained PPO policies used for the final maneuver evaluations.

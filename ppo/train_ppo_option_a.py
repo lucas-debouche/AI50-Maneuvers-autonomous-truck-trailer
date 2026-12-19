@@ -1,10 +1,12 @@
-"""AI50 — PPO-only Option A: train from scratch on full Turn Backward.
+"""AI50 ? PPO Option A generalized trainer.
+
+Train PPO from scratch on straight, turn, or S-curve,
+in forward or backward motion.
+
+Uses the shared TruckMDPEnv and its default reward.
 
 Run from the repository root:
-    python train_ppo_option_a.py
-
-Does NOT use DDPG, BC, DAgger, or any existing PPO checkpoint.
-Does NOT modify shared MDP or existing runs. Requires installed gym package + SB3.
+    python -m ppo.train_ppo_option_a --course turn --velocity -2.012
 """
 
 import argparse
@@ -23,13 +25,16 @@ from stable_baselines3.common.monitor import Monitor
 
 from gym_truck_backerupper.mdp.wrap_env import GymBackerUpperBackend, TruckMDPEnv
 
-COURSE = ((28.0, -18.0, 180.0), (-8.0, 22.0, 90.0))
-VELOCITY = -2.012
+COURSES = {
+    "straight": ((28.0, 0.0, 180.0), (-28.0, 0.0, 180.0)),
+    "turn": ((28.0, -18.0, 180.0), (-8.0, 22.0, 90.0)),
+    "scurve": ((30.0, -16.0, 180.0), (-30.0, 16.0, 180.0)),
+}
 
 
-def make_env(monitor_file=None):
+def make_env(course_name, velocity, monitor_file=None):
     raw = gym.make("TruckBackerUpper-v0")
-    backend = GymBackerUpperBackend(raw, velocity=VELOCITY, course=COURSE)
+    backend = GymBackerUpperBackend(raw, velocity=velocity, course=COURSES[course_name])
     env = TruckMDPEnv(backend)  # Original shared MDP reward
     if monitor_file is not None:
         env = Monitor(env, filename=str(monitor_file), info_keywords=("success", "stop_reason"))
@@ -99,6 +104,8 @@ class TrackAndEvaluate(BaseCallback):
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--course", choices=COURSES, default="turn")
+    parser.add_argument("--velocity", type=float, default=-2.012)
     parser.add_argument("--timesteps", type=int, default=120_000)
     parser.add_argument("--eval-every", type=int, default=10_000)
     parser.add_argument("--seed", type=int, default=3)
@@ -111,8 +118,8 @@ def main():
         parser.error(f"Run directory already exists (no overwrite): {run_dir}")
     run_dir.mkdir(parents=True)
     params = {
-        "algorithm": "PPO only (from scratch)", "course": "turn", "course_poses": COURSE,
-        "velocity": VELOCITY, "seed": args.seed, "timesteps": args.timesteps,
+        "algorithm": "PPO only (from scratch)", "course": args.course, "course_poses": COURSES[args.course],
+        "velocity": args.velocity, "seed": args.seed, "timesteps": args.timesteps,
         "eval_every": args.eval_every, "eval_seed": 42,
         "learning_rate": 1e-4, "n_steps": 2048, "batch_size": 256,
         "n_epochs": 10, "gamma": 0.99, "gae_lambda": 0.95,
@@ -122,8 +129,8 @@ def main():
         "note": "Evaluation: one fixed deterministic task, NOT a robustness estimate.",
     }
     (run_dir / "params.json").write_text(json.dumps(params, indent=2), encoding="utf-8")
-    train_env = make_env(monitor_file=run_dir / "train")
-    eval_env = make_env()
+    train_env = make_env(args.course, args.velocity, monitor_file=run_dir / "train")
+    eval_env = make_env(args.course, args.velocity)
     try:
         model = PPO(
             "MlpPolicy", train_env, device="cpu", verbose=1, seed=args.seed,

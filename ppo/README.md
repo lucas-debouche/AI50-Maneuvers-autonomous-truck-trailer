@@ -1,88 +1,158 @@
-
 # PPO — Autonomous Truck-Trailer Maneuvering
 
-This module implements Proximal Policy Optimization (PPO) for autonomous truck-trailer maneuvering using the project's shared Markov Decision Process (MDP).
+## Overview
 
-## Features
+This module implements **Proximal Policy Optimization (PPO)** using Stable-Baselines3 for autonomous truck-trailer maneuvering.
 
-- PPO training with Stable-Baselines3.
-- Forward and reverse maneuvers.
-- Straight, turn, S-curve and random courses.
-- Configurable learning rate, rollout length and exploration.
+PPO uses the project's shared MDP through `GymBackerUpperBackend` and `TruckMDPEnv`, including the common observation space, continuous steering actions, reward function and termination conditions.
+
+The implementation supports:
+
+- Straight, Turn and S-Curve trajectories.
+- Forward and backward driving.
+- PPO training from scratch.
 - Periodic deterministic evaluation.
-- Automatic best-model checkpoint selection based on success rate, then mean reward.
-- Integration with the project's common training metrics system.
-- Episode-level and step-level metrics.
+- Best and last checkpoint saving.
+- Evaluation metrics and experiment tracking.
 
-## Training
+## 1. Installation
 
-Run from the repository root:
+Run the following commands from the repository root with the project's Python environment activated:
 
 ```powershell
-python ppo/train_ppo.py --course straight --velocity -2.012 --timesteps 200000 --eval-every 10000 --n-eval 10 --seed 42 --log-std-init -2.0 --learning-rate 0.0003 --n-steps 512 --run-name ppo_straight_backward
+pip install -r ppo/requirements.txt
 ```
 
-A negative velocity corresponds to reverse motion.
+The PPO experiments were performed using **Stable-Baselines3 2.9.2**. The project's simulator and shared MDP must also be installed and importable.
 
-Available courses:
+## 2. PPO configurations
 
-- `straight`
-- `turn`
-- `scurve`
-- `random`
+Two configurations were investigated.
 
-## Evaluation
+| Parameter | Initial PPO (Baseline) | PPO Option A |
+|---|---|---|
+| Neural network | 64 × 64 | 256 × 256 |
+| Activation | Tanh | ReLU |
+| Learning rate | 3e-4 | 1e-4 |
+| Rollout length (`n_steps`) | 512 | 2048 |
+| Batch size | 64 | 256 |
+| Optimization epochs | 4 | 10 |
+| Initial log standard deviation | −2.0 | −1.0 |
 
-Evaluate a saved checkpoint:
+Option A also uses `gamma=0.99`, `gae_lambda=0.95` and `clip_range=0.2`.
+
+The original configuration succeeded on the Straight Forward and Straight Backward scenarios.
+
+Option A was then developed to improve performance on curved trajectories. It succeeded on all four curved scenarios tested.
+
+Multiple hyperparameters were changed simultaneously, so their individual contributions have not been isolated experimentally.
+
+## 3. Training
+
+All commands are executed from the repository root.
+
+### Initial PPO configuration
+
+Example: Straight Backward.
 
 ```powershell
-python ppo/evaluate_ppo.py --model ppo/runs/ppo_straight_backward/best.zip --course straight --velocity -2.012 --episodes 10 --seed 100
+python ppo/train_ppo.py --course straight --velocity -2.012 --timesteps 200000 --eval-every 10000 --n-eval 10 --seed 42 --log-std-init -2.0 --learning-rate 0.0003 --n-steps 512 --run-name ppo_straight_backward_reproduction
+```
+
+### PPO Option A — Recommended for curved maneuvers
+
+Example: Turn Backward.
+
+```powershell
+python -m ppo.train_ppo_option_a --course turn --velocity -2.012 --timesteps 120000 --eval-every 10000 --seed 3 --run-name ppo_turn_backward_reproduction
+```
+
+To train other trajectories, use:
+
+- `--course straight`, `turn`, or `scurve`.
+- `--velocity 2.012` for forward motion.
+- `--velocity -2.012` for backward motion.
+
+Always select a new `--run-name` to preserve existing training outputs.
+
+Each Option A training run starts from a newly initialized PPO policy. No DDPG demonstrations or imitation learning are used.
+
+## 4. Evaluation
+
+Example: Evaluate the trained Turn Backward checkpoint.
+
+```powershell
+python ppo/evaluate_ppo.py --model ppo/runs/ppo_turn_backward_option_a_120k/best.zip --course turn --velocity -2.012 --episodes 3 --output ppo/runs/ppo_turn_backward_option_a_120k/best_diagnostics.csv
 ```
 
 The evaluator reports:
 
 - Success rate.
-- Mean cumulative reward.
+- Cumulative reward.
 - Mean lateral tracking error.
-- Docking distance and distance to the goal.
+- Mean steering variation.
+- Final distance to the goal.
+- Docking distance.
 - Final heading error.
 - Termination reason.
 
-## Training outputs
+Repeated deterministic evaluations on an unchanged scenario are not independent robustness tests.
 
-Each training run produces:
+## 5. Results
+
+PPO successfully completed all six fixed evaluation scenarios.
+
+| Maneuver | Velocity (m/s) | Reward | Mean lateral error (m) |
+|---|---:|---:|---:|
+| Straight Forward | +2.012 | +124.32 | 0.025 |
+| Straight Backward | −2.012 | +122.67 | 0.390 |
+| Turn Forward | +2.012 | +107.02 | 0.609 |
+| Turn Backward | −2.012 | +94.54 | 1.029 |
+| S-Curve Forward | +2.012 | +90.50 | 1.095 |
+| S-Curve Backward | −2.012 | +71.44 | 1.290 |
+
+The straight courses were solved using the initial PPO configuration. The four curved courses were solved using Option A.
+
+These results demonstrate successful fixed-scenario maneuvers, not generalization to arbitrary initial states.
+
+For the complete experimental history, failed experiments, hyperparameter changes and detailed metrics, see **[RESULTATS_PPO.md](RESULTATS_PPO.md)**.
+
+## 6. Training outputs
+
+The Option A trainer saves outputs under:
 
 ```text
 ppo/runs/<run_name>/
-├── best.zip
-├── last.zip
-├── train_metrics.csv
-├── eval_metrics.csv
-└── metrics/
-    ├── episodes_results.csv
-    └── episodes/
-        ├── 1.csv
-        ├── 2.csv
-        └── ...
+    best.zip
+    last.zip
+    params.json
+    eval_history.csv
+    train.monitor.csv
 ```
 
-The common metrics files use semicolon-separated CSV format.
+Additional diagnostic CSV files can be generated with `evaluate_ppo.py`.
 
-`episodes_results.csv` contains episode-level reward, loss, success, precision and stability.
+The baseline trainer uses its own training and metrics output structure.
 
-Each file under `episodes/` contains the observations, action, reward, next observations and termination flags for individual transitions.
+Trained checkpoint weights are preserved separately when not included in the repository.
 
-**Note:** Episode-level PPO loss is currently recorded as `NaN`. PPO optimization losses are computed per rollout update rather than per episode.
+## 7. Remaining validation
 
-## Checkpoints
+The following tasks are recommended before a final algorithm comparison:
 
-- `best.zip`: the checkpoint with the highest deterministic evaluation success rate, using mean reward as a tie-breaker.
-- `last.zip`: the last trained checkpoint.
+1. Test robustness under varied initial conditions.
+2. Validate evaluation consistency across PPO and DDPG.
+3. Compare success rate, reward, trajectory precision and steering stability.
+4. Investigate potential improvements to S-Curve Backward, particularly final orientation accuracy.
 
-## Current validation
+## 8. Main files
 
-PPO has been validated on the fixed straight-backward course with a velocity of `-2.012`.
+| File | Purpose |
+|---|---|
+| `train_ppo.py` | Initial PPO training configuration |
+| `train_ppo_option_a.py` | Generalized Option A trainer |
+| `evaluate_ppo.py` | Checkpoint evaluation |
+| `RESULTATS_PPO.md` | Complete experimental results |
+| `requirements.txt` | PPO dependencies |
 
-A reference experiment using 200,000 timesteps, a learning rate of `3e-4` and `n_steps=512` produced a checkpoint at approximately 140,000 timesteps that succeeded on the fixed deterministic evaluation scenario.
-
-Generalization to perturbed initial conditions and other courses remains to be validated.
+**AI50 — Deep Reinforcement Learning for Autonomous Truck-Trailer Maneuvering**
