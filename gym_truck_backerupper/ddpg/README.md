@@ -13,26 +13,51 @@ ddpg/
 └── train_ddpg.py      # Training loop, evaluation, CSV metrics
 ```
 
-## 2. Quick start
+## 2. Run a training
+
+Run the commands from the `gym_truck_backerupper/` directory, which contains
+`ddpg/`, `mdp/`, and `train/`.
 
 ```bash
-# Reverse straight line (default), 500 episodes
-python -m train.train_ddpg --course straight --velocity -2.012 --episodes 500
+# Fixed turn course, forward, up to 500 episodes
+python -m ddpg.train_ddpg --course turn --velocity 2.012 --episodes 500 --seed 0 --run-name ddpg_turn_fwd_s0
 
-# Easier first validation: forward straight line
-python -m train.train_ddpg --course straight --velocity 2.012 --run-name ddpg_straight_forward
+# Random start and goal, forward
+python -m ddpg.train_ddpg --course random --velocity 2.012 --episodes 1000 --seed 0 --run-name ddpg_random_fwd_s0
+
+# Backward
+python -m ddpg.train_ddpg --course turn --velocity -2.012 --episodes 500 --seed 0 --run-name ddpg_turn_fwd_s0
+
 ```
+
+
+
+For a fixed course, use one evaluation episode per checkpoint and stop after
+four successful evaluations in a row:
+
+```bash
+python -m ddpg.train_ddpg --course turn --velocity 2.012 --n-eval 1 --success-threshold 1.0 --early-stop-patience 4 --run-name ddpg_turn_forward
+```
+
+By default, the trainer evaluates every 25 training episodes on 20 episodes
+with exploration noise disabled. It stops early after three consecutive
+evaluations reach a 90% success rate. For fixed courses, repeated evaluations
+use the same start and goal; `random` generates new start and goal poses on
+each episode reset.
 
 | Argument                        | Default                 | Meaning                                                                      |
 | ------------------------------- | ----------------------- | ---------------------------------------------------------------------------- |
-| `--course`                      | `straight`              | `straight`, `turn`, `scurve` (fixed courses) or `random` (random start/goal) |
+| `--course`                      | `straight`              | `straight`, `turn`, `scurve`, `circle` (fixed courses) or `random` (random start/goal) |
 | `--velocity`                    | `-2.012`                | Constant speed in m/s. Negative = reverse, positive = forward                |
 | `--episodes`                    | `500`                   | Number of training episodes                                                  |
 | `--warmup`                      | `5000`                  | Initial steps with random actions to fill the buffer                         |
 | `--batch-size`                  | `256`                   | Mini-batch size for each update                                              |
 | `--sigma-start` / `--sigma-end` | `0.3` / `0.05`          | Exploration noise (std), decayed linearly                                    |
 | `--sigma-decay-steps`           | `100000`                | Steps over which the noise decays                                            |
-| `--eval-every`                  | `25`                    | Run 10 deterministic evaluation episodes every N episodes                    |
+| `--eval-every`                  | `25`                    | Evaluate every N training episodes                                           |
+| `--n-eval`                      | `20`                    | Number of evaluation episodes per checkpoint                                 |
+| `--success-threshold`           | `0.9`                   | Evaluation success rate required for early stopping                          |
+| `--early-stop-patience`         | `3`                     | Consecutive successful evaluations required; `0` disables early stopping     |
 | `--seed`                        | `0`                     | Random seed (use several seeds for comparisons)                              |
 | `--run-name`                    | `ddpg_straight_reverse` | Name of the metrics CSV and of the checkpoint folder                         |
 | `--init-actor`                  | —                       | Path to Behavioral Cloning actor weights (`.pt`)                             |
@@ -40,8 +65,10 @@ python -m train.train_ddpg --course straight --velocity 2.012 --run-name ddpg_st
 
 **Outputs**
 
-- `training_metrics/<run-name>.csv` — one line per episode, via `TrainingMetricsDirectory` (`;`-separated).
-- `runs/<run-name>/last.pt` and `best.pt` — checkpoints (actor + critic), saved at each evaluation.
+- `runs/<run-name>/metrics.csv` — one row per training episode.
+- `runs/<run-name>/params.json` — arguments used for the run.
+- `runs/<run-name>/last.pt` — latest checkpoint, saved at every evaluation.
+- `runs/<run-name>/best.pt` — best evaluated checkpoint.
 
 ## 3. How DDPG works here
 

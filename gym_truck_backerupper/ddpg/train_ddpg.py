@@ -23,7 +23,6 @@ from .ddpg import DDPGAgent
 from .replay_buffer import ReplayBuffer
 
 
-COURSES.append(("random", [], [])) # simulator draws random start/goal (generalisation test)
 LAT_SCALE = ObsConfig().lat_scale
 
 
@@ -37,7 +36,7 @@ def _get_course(course_name):
     elif course_name == "circle":
         return COURSES[3][1:3]
     elif course_name == "random":
-        return COURSES[-1][1:3]
+        return None
     else:
         raise ValueError(f"Unknown course name: {course_name}")
 
@@ -103,22 +102,34 @@ def main():
     p.add_argument(
         "--n-eval",
         type=int,
-        default=None,
-        help="evaluation episodes (default: 1 for fixed courses, 10 for random)",
+        default=20,
+        help="evaluation episodes per checkpoint (default: 20)",
+    )
+    p.add_argument(
+        "--success-threshold",
+        type=float,
+        default=0.9,
+        help="success rate required at an evaluation checkpoint to count toward early stopping",
+    )
+    p.add_argument(
+        "--early-stop-patience",
+        type=int,
+        default=3,
+        help="consecutive evaluation checkpoints meeting the success threshold before stopping (0 disables)",
     )
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--run-name", default="ddpg_straight_reverse")
     p.add_argument("--init-actor", default=None, help="BC actor weights (.pt) for Imitation init")
     p.add_argument("--demos", default=None, help="npz with s,a,r,s2,done (see README)")
     args = p.parse_args()
-    if args.n_eval is not None and args.n_eval <= 0:
+    if args.n_eval <= 0:
         p.error("--n-eval must be a positive integer")
-    if args.n_eval is not None:
-        n_eval = args.n_eval
-    elif args.course == "random":
-        n_eval = 10
-    else:
-        n_eval = 1
+    if args.eval_every <= 0:
+        p.error("--eval-every must be a positive integer")
+    if not 0.0 < args.success_threshold <= 1.0:
+        p.error("--success-threshold must be greater than 0 and at most 1")
+    if args.early_stop_patience < 0:
+        p.error("--early-stop-patience must be non-negative")
 
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -147,7 +158,9 @@ def main():
         training_episodes=[]
     )
 
-    total_steps, best_r = 0, -1.0
+    total_steps = 0
+    best_eval_success, best_eval_reward = -1.0, float("-inf")
+    successful_evals = 0
     for ep in range(1, args.episodes + 1):
         frac = min(1.0, total_steps / args.sigma_decay_steps)
         sigma = args.sigma_start + frac * (args.sigma_end - args.sigma_start)
@@ -185,14 +198,35 @@ def main():
               f"success {ok} | stop reason: {stop_reason} | |e_lat| {prec:5.2f} m | sigma {sigma:.2f}")
 
         if ep % args.eval_every == 0:
-            evals = [run_episode(eval_env, agent, buffer, 0.0, 0, 0, 0, train=False) for _ in range(n_eval)]
+            evals = [
+                run_episode(eval_env, agent, buffer, 0.0, 0, 0, 0, train=False)
+                for _ in range(args.n_eval)
+            ]
             mean_r = float(np.mean([e[0] for e in evals]))
             sr = float(np.mean([e[2] for e in evals]))
-            print(f"   >>> eval success rate: {sr:.0%}")
+            successes = sum(e[2] for e in evals)
+            print(f"   >>> eval success rate: {successes}/{args.n_eval} ({sr:.0%})")
             agent.save(os.path.join(out_dir, "last.pt"))
-            if mean_r >= best_r:
-                best_r = mean_r
+            if (sr, mean_r) > (best_eval_success, best_eval_reward):
+                best_eval_success, best_eval_reward = sr, mean_r
                 agent.save(os.path.join(out_dir, "best.pt"))
+            if args.early_stop_patience:
+                if sr >= args.success_threshold:
+                    successful_evals += 1
+                else:
+                    successful_evals = 0
+                print(
+                    f"      early-stop condition: {successful_evals}/"
+                    f"{args.early_stop_patience} consecutive evaluations "
+                    f"at >= {args.success_threshold:.0%}"
+                )
+                if successful_evals >= args.early_stop_patience:
+                    print(
+                        f"   >>> stopping early: success rate stayed at or above "
+                        f"{args.success_threshold:.0%} for "
+                        f"{args.early_stop_patience} evaluations"
+                    )
+                    break
     env.close(); eval_env.close()
 
 
