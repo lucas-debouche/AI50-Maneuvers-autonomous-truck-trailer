@@ -20,11 +20,24 @@ from gym_truck_backerupper.mdp.wrap_env import (
     TruckMDPEnv,
 )
 
+from gym_truck_backerupper.train.imitation_learning.course_utils import (
+    COURSES as SHARED_COURSES,
+)
 
+'''
 COURSES = {
     "straight": ((28.0, 0.0, 180.0), (-28.0, 0.0, 180.0)),
     "turn": ((28.0, -18.0, 180.0), (-8.0, 22.0, 90.0)),
     "scurve": ((30.0, -16.0, 180.0), (-30.0, 16.0, 180.0)),
+    "random": None,
+}
+'''
+
+COURSES = {
+    "straight": tuple(SHARED_COURSES[0][1:3]),
+    "turn": tuple(SHARED_COURSES[1][1:3]),
+    "scurve": tuple(SHARED_COURSES[2][1:3]),
+    "circle": tuple(SHARED_COURSES[3][1:3]),
     "random": None,
 }
 
