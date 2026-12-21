@@ -86,11 +86,13 @@ class DDPGAgent:
 
         return float(critic_loss.item()), float(actor_loss.item()) # return the losses as floats
 
-    # Load either a path file or a state_dict directly.
+    # Load actor weights from a state_dict or a full DDPG checkpoint.
     def load_actor(self, path_or_state_dict):
-        """Initialise the actor from a Behavioral-Cloning network (same architecture)."""
+        """Initialize the actor from actor weights or a full DDPG checkpoint."""
         sd = torch.load(path_or_state_dict, map_location=self.device) \
             if isinstance(path_or_state_dict, str) else path_or_state_dict
+        if isinstance(sd, dict) and "actor" in sd and "critic" in sd:
+            sd = sd["actor"]
         self.actor.load_state_dict(sd)
         self.actor_t.load_state_dict(sd)
 
