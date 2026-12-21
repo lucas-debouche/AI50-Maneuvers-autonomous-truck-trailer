@@ -1,0 +1,8 @@
+﻿# PPO local training outputs
+/runs/
+/results/
+/models/
+
+# Python temporary files
+__pycache__/
+*.pyc
