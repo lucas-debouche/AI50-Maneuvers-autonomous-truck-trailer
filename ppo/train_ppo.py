@@ -1,489 +1,386 @@
+"""
+AI50 - PPO Training
 
-"""Train PPO agents for autonomous truck-trailer maneuvering.
+Train PPO agents from scratch on straight, turn, S-curve,
+circle, and randomly generated trajectories.
 
-Uses the shared MDP and training metrics system.
+Supports forward and backward driving.
+
+Uses the shared TruckMDPEnv and its default reward.
+
+Run from repository root:
+    python -m ppo.train_ppo --help
 """
 
 import argparse
 import csv
+import json
+from collections import Counter
 from pathlib import Path
 
 import gymnasium as gym
+import gym_truck_backerupper  # noqa: F401, registers simulator
 import numpy as np
-import gym_truck_backerupper  # Register Gymnasium environment
-
+import torch
 from stable_baselines3 import PPO
 from stable_baselines3.common.callbacks import BaseCallback
 from stable_baselines3.common.monitor import Monitor
 
-from gym_truck_backerupper.mdp.wrap_env import (
-    GymBackerUpperBackend,
-    TruckMDPEnv,
-)
-from gym_truck_backerupper.metrics import (
-    TrainingEpisodeMetrics,
-    TrainingEpisodeStepMetrics,
-)
-from gym_truck_backerupper.metrics.method_directory import (
-    TrainingMethodMetricsDirectory,
-)
+from gym_truck_backerupper.mdp.wrap_env import GymBackerUpperBackend, TruckMDPEnv
+from gym_truck_backerupper.train.imitation_learning.course_utils import COURSES as SHARED_COURSES
+from ppo.metrics_wrapper import PPOMetricsWrapper
+from stable_baselines3.common.logger import configure
 
 
 COURSES = {
-    "straight": ((28.0, 0.0, 180.0), (-28.0, 0.0, 180.0)),
-    "turn": ((28.0, -18.0, 180.0), (-8.0, 22.0, 90.0)),
-    "scurve": ((30.0, -16.0, 180.0), (-30.0, 16.0, 180.0)),
+    "straight": tuple(SHARED_COURSES[0][1:3]),
+    "turn": tuple(SHARED_COURSES[1][1:3]),
+    "scurve": tuple(SHARED_COURSES[2][1:3]),
+    "circle": tuple(SHARED_COURSES[3][1:3]),
     "random": None,
 }
 
-OBS_NAMES = [
-    "tractor_heading_err",
-    "trailer_heading_err",
-    "trailer_lat_err",
-    "hitch",
-    "steering",
-    "velocity",
-    "preview_x1",
-    "preview_y1",
-    "preview_x2",
-    "preview_y2",
-    "preview_x3",
-    "preview_y3",
-    "goal_x",
-    "goal_y",
-    "goal_heading",
-]
-
-METRIC_FIELDS = [
-    "episode_id",
-    "reward",
-    "loss",
-    "success",
-    "stop_reason",
-    "precision",
-    "stability",
-]
-
-
-def make_env(course, velocity, seed=None):
-    """Create the shared MDP environment for PPO."""
-    raw_env = gym.make("TruckBackerUpper-v0")
-
+def make_env(course_name, velocity, monitor_file=None, metrics_path=None):
+    raw = gym.make("TruckBackerUpper-v0")
     backend = GymBackerUpperBackend(
-        raw_env,
+        raw,
         velocity=velocity,
-        course=COURSES[course],
+        course=COURSES[course_name],
     )
+    env = TruckMDPEnv(backend)
 
-    env = Monitor(TruckMDPEnv(backend))
+    if metrics_path is not None:
+        env = PPOMetricsWrapper(env, metrics_path)
 
-    if seed is not None:
-        env.action_space.seed(seed)
+    if monitor_file is not None:
+        env = Monitor(
+            env,
+            filename=str(monitor_file),
+            info_keywords=("success", "stop_reason"),
+        )
 
     return env
 
 
-def save_metrics(path, record):
-    """Append episode metrics to a PPO-specific CSV."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    file_exists = path.exists() and path.stat().st_size > 0
-
-    with path.open("a", newline="", encoding="utf-8") as file:
-        writer = csv.DictWriter(file, fieldnames=METRIC_FIELDS)
-
-        if not file_exists:
-            writer.writeheader()
-
-        writer.writerow(record)
-
-
-def get_stop_reason(info, truncated):
-    """Return a readable episode termination reason."""
-    if info.get("stop_reason"):
-        return str(info["stop_reason"])
-
-    if info.get("success", False):
-        return "success"
-
-    if truncated:
-        return "times_up"
-
-    return "unknown"
-
-
-def calculate_precision(observations):
-    """Mean absolute trailer lateral error in meters."""
-    if not observations:
-        return float("nan")
-
-    return float(np.mean(observations))
-
-
-def calculate_stability(steering_values):
-    """Mean absolute change in normalized steering."""
-    if len(steering_values) < 2:
-        return 0.0
-
-    return float(np.mean(np.abs(np.diff(steering_values))))
-
-
-def evaluate(model, env, n_episodes, metrics_path, start_id):
-    """Evaluate the deterministic policy on the selected course."""
-    rewards = []
-    successes = []
-
-    for episode_index in range(n_episodes):
-        obs, _ = env.reset()
-
-        reward_sum = 0.0
-        lateral_errors = []
-        steering_values = [float(obs[4])]
-
-        terminated = False
-        truncated = False
-        info = {}
-
-        while not (terminated or truncated):
-            action, _ = model.predict(
-                obs,
-                deterministic=True,
-            )
-
-            obs, reward, terminated, truncated, info = env.step(action)
-
-            reward_sum += float(reward)
-            lateral_errors.append(abs(float(obs[2])) * 5.0)
-            steering_values.append(float(obs[4]))
-
-        success = bool(info.get("success", False))
-
-        rewards.append(reward_sum)
-        successes.append(success)
-
-        save_metrics(
-            metrics_path,
-            {
-                "episode_id": start_id + episode_index,
-                "reward": reward_sum,
-                "loss": float("nan"),
-                "success": success,
-                "stop_reason": get_stop_reason(info, truncated),
-                "precision": calculate_precision(lateral_errors),
-                "stability": calculate_stability(steering_values),
-            },
-        )
-
-    return float(np.mean(rewards)), float(np.mean(successes))
-
-
-class PPOTrackingCallback(BaseCallback):
-    """Record training metrics and evaluate PPO periodically."""
-
-    def __init__(
-        self,
-        eval_env,
-        run_dir,
-        eval_freq,
-        n_eval,
-        course,
-        velocity,
-        verbose=0,
-    ):
-        super().__init__(verbose)
-
+class TrackAndEvaluate(BaseCallback):
+    def __init__(self, eval_env, run_dir, eval_every):
+        super().__init__(verbose=0)
         self.eval_env = eval_env
         self.run_dir = run_dir
-        self.eval_freq = eval_freq
-        self.n_eval = n_eval
+        self.eval_every = eval_every
+        self.n_episodes = 0
+        self.n_success = 0
+        self.reasons = Counter()
+        self.best_score = (-1.0, float("-inf"))
+        self.rows_path = run_dir / "eval_history.csv"
+        self.success_streak = 0
+        self.early_stop_patience = 4
+        self.stopped_early = False
 
-        self.course = course
-        self.direction = "backward" if velocity < 0 else "forward"
-
-        self.train_path = run_dir / "train_metrics.csv"
-        self.eval_path = run_dir / "eval_metrics.csv"
-
-        # Shared project metrics: episode and transition records.
-        self.common_metrics = TrainingMethodMetricsDirectory(
-            "ppo",
-            run_dir / "metrics",
-        )
-
-        self.best_success_rate = -1.0
-        self.best_reward = float("-inf")
-
-        self.train_episode_id = 0
-        self.eval_episode_id = 0
-
-        self.ep_reward = 0.0
-        self.lateral_errors = []
-        self.steering_values = []
-
-    def _save_step_metrics(
-        self,
-        previous_obs,
-        next_obs,
-        action,
-        reward,
-        info,
-        done,
-    ):
-        """Save one transition using the shared metrics interface."""
-        previous_obs = np.asarray(previous_obs, dtype=float).reshape(-1)
-        next_obs = np.asarray(next_obs, dtype=float).reshape(-1)
-
-        if len(previous_obs) != 15 or len(next_obs) != 15:
-            raise ValueError("Expected 15-dimensional MDP observations")
-
-        truncated = bool(info.get("TimeLimit.truncated", False))
-        terminated = bool(done and not truncated)
-
-        step_values = {}
-
-        for index, name in enumerate(OBS_NAMES):
-            step_values[f"obs_{name}"] = float(previous_obs[index])
-            step_values[f"next_obs_{name}"] = float(next_obs[index])
-
-        episode_id = self.train_episode_id + 1
-
-        record = TrainingEpisodeStepMetrics(
-            episode_id=episode_id,
-            course=self.course,
-            direction=self.direction,
-            action_steer=float(action),
-            reward=float(reward),
-            terminated=terminated,
-            truncated=truncated,
-            success=bool(info.get("success", False)),
-            **step_values,
-        )
-
-        self.common_metrics.episodes_directory.get_element(
-            episode_id
-        ).add_row(record)
-
-    def _save_episode_metrics(self, info, truncated):
-        """Save a completed training episode."""
-        self.train_episode_id += 1
-
-        precision = calculate_precision(self.lateral_errors)
-        stability = calculate_stability(self.steering_values)
-        success = bool(info.get("success", False))
-
-        # PPO optimization loss is measured per update, not per episode.
-        # NaN explicitly indicates that no episode-level loss is defined.
-        loss = float("nan")
-
-        save_metrics(
-            self.train_path,
-            {
-                "episode_id": self.train_episode_id,
-                "reward": self.ep_reward,
-                "loss": loss,
-                "success": success,
-                "stop_reason": get_stop_reason(info, truncated),
-                "precision": precision,
-                "stability": stability,
-            },
-        )
-
-        self.common_metrics.episodes_file.add_record(
-            TrainingEpisodeMetrics(
-                episode_id=self.train_episode_id,
-                reward=float(self.ep_reward),
-                loss=loss,
-                was_success=success,
-                precision=precision,
-                stability=stability,
-            )
-        )
-
-        self.ep_reward = 0.0
-        self.lateral_errors = []
-        self.steering_values = []
-
-    def _evaluate_and_checkpoint(self):
-        """Evaluate the policy and save the best checkpoint."""
-        mean_reward, success_rate = evaluate(
-            self.model,
-            self.eval_env,
-            self.n_eval,
-            self.eval_path,
-            self.eval_episode_id + 1,
-        )
-
-        self.eval_episode_id += self.n_eval
-
-        print(
-            f"\n[EVAL] steps={self.num_timesteps} "
-            f"reward={mean_reward:.2f} "
-            f"success_rate={success_rate:.0%}"
-        )
-
-        self.model.save(str(self.run_dir / "last"))
-
-        # Success rate is the primary checkpoint criterion.
-        # Mean reward breaks ties.
-        is_better = (
-            success_rate > self.best_success_rate
-            or (
-                success_rate == self.best_success_rate
-                and mean_reward > self.best_reward
-            )
-        )
-
-        if is_better:
-            self.best_success_rate = success_rate
-            self.best_reward = mean_reward
-
-            self.model.save(str(self.run_dir / "best"))
-
-            print(
-                f"[BEST] steps={self.num_timesteps} "
-                f"success_rate={success_rate:.0%} "
-                f"reward={mean_reward:.2f}"
-            )
+    def _on_training_start(self):
+        with self.rows_path.open("w", newline="", encoding="utf-8") as f:
+            csv.writer(f).writerow(["timesteps", "success", "reward", "steps", "reason", "path_progress_m", "goal_distance_m"])
 
     def _on_step(self):
-        """Process one PPO training transition."""
-        infos = self.locals["infos"]
-        dones = self.locals["dones"]
-        rewards = self.locals["rewards"]
-        new_obs = self.locals["new_obs"]
+        for done, info in zip(self.locals.get("dones", []), self.locals.get("infos", [])):
+            if done:
+                self.n_episodes += 1
+                ok = bool(info.get("success", False))
+                self.n_success += int(ok)
+                self.reasons[str(info.get("stop_reason") or "unknown")] += 1
+        if self.num_timesteps % self.eval_every == 0:
+            obs, _ = self.eval_env.reset(seed=42)
+            total_reward = 0.0
+            nsteps = 0
+            ended = False
+            info = {}
+            while nsteps < 3000:
+                action, _ = self.model.predict(obs, deterministic=True)
+                obs, reward, terminated, truncated, info = self.eval_env.step(action)
+                total_reward += float(reward)
+                nsteps += 1
+                if terminated or truncated:
+                    ended = True
+                    break
+            if not ended:
+                raise RuntimeError("Evaluation exceeded 3000 steps without termination")
+            sim = self.eval_env.unwrapped.mdp.backend.sim
+            progress = float("nan")
+            goal_distance = float("nan")
+            if sim is not None:
+                idx = int(sim.last_index)
+                progress = float(sim.track_vector[idx, 4])
+                goal_distance = float(np.hypot(sim.x2[sim.sim_i - 1] - sim.qg[0], sim.y2[sim.sim_i - 1] - sim.qg[1]))
+            success = bool(info.get("success", False))
+            reason = str(info.get("stop_reason") or "unknown")
+            with self.rows_path.open("a", newline="", encoding="utf-8") as f:
+                csv.writer(f).writerow([self.num_timesteps, int(success), total_reward, nsteps, reason, progress, goal_distance])
+            print(f"\n[EVAL] steps={self.num_timesteps} success={success} reward={total_reward:.2f} "
+                  f"episode_steps={nsteps} reason={reason} progress={progress:.2f}m "
+                  f"train_success={self.n_success}/{self.n_episodes}", flush=True)
+            score = (float(success), total_reward)
+            if score > self.best_score:
+                self.best_score = score
+                self.model.save(str(self.run_dir / "best.zip"))
+                print(f"[BEST] saved checkpoint at {self.num_timesteps} steps", flush=True)
+            # Early stopping based on consecutive successful evaluations
+            if success:
+                self.success_streak += 1
+            else:
+                self.success_streak = 0
 
-        info = infos[0]
-        done = bool(dones[0])
+            print(
+                f"[EARLY STOP] Successful evaluations: "
+                f"{self.success_streak}/{self.early_stop_patience}",
+                flush=True,
+            )
 
-        # SB3 automatically resets finished environments.
-        # Use the terminal observation for completed episodes.
-        next_obs = (
-            info.get("terminal_observation", new_obs[0])
-            if done else new_obs[0]
-        )
-
-        # Observation used to compute the current PPO action.
-        # Available in the SB3 rollout callback locals.
-        obs_tensor = self.locals["obs_tensor"]
-        previous_obs = (
-            obs_tensor.detach().cpu().numpy()[0]
-        )
-
-        raw_action = np.asarray(
-            self.locals["actions"][0],
-            dtype=float,
-        )
-
-        action = float(
-            np.clip(
-                raw_action,
-                self.model.action_space.low,
-                self.model.action_space.high,
-            ).reshape(-1)[0]
-        )
-
-        self._save_step_metrics(
-            previous_obs=previous_obs,
-            next_obs=next_obs,
-            action=action,
-            reward=float(rewards[0]),
-            info=info,
-            done=done,
-        )
-
-        self.ep_reward += float(rewards[0])
-        self.lateral_errors.append(abs(float(next_obs[2])) * 5.0)
-        self.steering_values.append(float(next_obs[4]))
-
-        if done:
-            truncated = bool(info.get("TimeLimit.truncated", False))
-            self._save_episode_metrics(info, truncated)
-
-        if self.num_timesteps % self.eval_freq == 0:
-            self._evaluate_and_checkpoint()
-
+            if self.success_streak >= self.early_stop_patience:
+                self.stopped_early = True
+                print(
+                    f"[EARLY STOP] PPO reached the success criterion "
+                    f"at {self.num_timesteps} timesteps.",
+                    flush=True,
+                )
+                return False
         return True
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="Train PPO on autonomous truck-trailer maneuvers."
-    )
-
-    parser.add_argument("--course", choices=COURSES, default="straight")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--course", choices=COURSES, default="turn")
     parser.add_argument("--velocity", type=float, default=-2.012)
-    parser.add_argument("--timesteps", type=int, default=50_000)
-    parser.add_argument("--eval-every", type=int, default=5_000)
-    parser.add_argument("--n-eval", type=int, default=10)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--log-std-init", type=float, default=-2.0)
-    parser.add_argument("--learning-rate", type=float, default=3e-4)
-    parser.add_argument("--n-steps", type=int, default=512)
-    parser.add_argument("--run-name", default="ppo_straight_reverse")
-
+    parser.add_argument("--timesteps", type=int, default=120_000)
+    parser.add_argument("--eval-every", type=int, default=10_000)
+    parser.add_argument("--early-stop-patience", type=int, default=4)
+    parser.add_argument("--learning-rate", type=float, default=0.0003)
+    parser.add_argument("--n-steps", type=int, default=1024)
+    parser.add_argument("--batch-size", type=int, default=128)
+    parser.add_argument("--seed", type=int, default=3)
+    parser.add_argument("--run-name", default="ppo_turn_backward_option_a_120k")
     args = parser.parse_args()
-
-    if args.timesteps <= 0 or args.eval_every <= 0 or args.n_eval <= 0:
-        parser.error("timesteps, eval-every and n-eval must be positive")
-
-    if args.learning_rate <= 0 or args.n_steps < 64:
-        parser.error("learning-rate must be positive and n-steps >= 64")
-
-    if args.velocity == 0:
-        parser.error("velocity must be nonzero")
-
-    # PPO uses a fixed batch size of 64 in this configuration.
-    if args.n_steps % 64 != 0:
-        parser.error("n-steps must be divisible by 64")
-
-    run_dir = Path(__file__).resolve().parent / "runs" / args.run_name
-
+    if args.timesteps <= 0 or args.eval_every <= 0:
+        parser.error("--timesteps and --eval-every must be positive")
+    if args.early_stop_patience <= 0:
+        parser.error("--early-stop-patience must be positive")
+    run_dir = Path("ppo") / "runs" / args.run_name
     if run_dir.exists():
-        parser.error(f"Run directory already exists: {run_dir}")
-
+        parser.error(f"Run directory already exists (no overwrite): {run_dir}")
     run_dir.mkdir(parents=True)
-
-    env = make_env(args.course, args.velocity, args.seed)
-    eval_env = make_env(args.course, args.velocity, args.seed + 1)
-
+    if not np.isfinite(args.learning_rate) or args.learning_rate <= 0:
+        parser.error("--learning-rate must be positive and finite")
+    if args.n_steps <= 1:
+        parser.error("--n-steps must be greater than 1")
+    if args.batch_size <= 0 or args.batch_size > args.n_steps:
+        parser.error("--batch-size must be between 1 and n-steps")
+    params = {
+        "algorithm": "PPO only (from scratch)", "course": args.course, "course_poses": COURSES[args.course],
+        "velocity": args.velocity, "seed": args.seed, "timesteps": args.timesteps,
+        "eval_every": args.eval_every,
+        "eval_seeds": (
+            list(range(1000, 1020))
+            if args.course == "random"
+            else [42]
+        ),
+        "learning_rate": args.learning_rate,
+        "n_steps": args.n_steps,
+        "batch_size": args.batch_size,
+        "n_epochs": 10, "gamma": 0.99, "gae_lambda": 0.95,
+        "clip_range": 0.2, "log_std_init": -1.0,
+        "net_arch": {"pi": [256, 256], "vf": [256, 256]}, "activation": "ReLU",
+        "reward": "TruckMDPEnv default (unchanged)",
+        "note": (
+            "Random: 20 reproducible validation trajectories per checkpoint."
+            if args.course == "random"
+            else "Fixed course: one deterministic evaluation task."
+        ),
+        "early_stop_patience": (
+            3 if args.course == "random"
+            else args.early_stop_patience
+        ),
+        "success_threshold": (
+            0.90 if args.course == "random" else 1.0
+        ),
+        "eval_episodes": (
+            20 if args.course == "random" else 1
+        ),
+    }
+    (run_dir / "params.json").write_text(json.dumps(params, indent=2), encoding="utf-8")
+    train_env = make_env(args.course, args.velocity, monitor_file=run_dir / "train", metrics_path=run_dir / "metrics.csv",)
+    eval_env = make_env(args.course, args.velocity)
     try:
         model = PPO(
-            "MlpPolicy",
-            env,
-            learning_rate=args.learning_rate,
-            n_steps=args.n_steps,
-            batch_size=64,
-            n_epochs=4,
-            gamma=0.99,
-            gae_lambda=0.95,
-            clip_range=0.2,
-            policy_kwargs={"log_std_init": args.log_std_init},
-            device="cpu",
-            verbose=1,
-            seed=args.seed,
+            "MlpPolicy", train_env, device="cpu", verbose=1, seed=args.seed,
+            policy_kwargs=dict(net_arch=dict(pi=[256, 256], vf=[256, 256]),
+                               activation_fn=torch.nn.ReLU, log_std_init=-1.0),
+            learning_rate=args.learning_rate, n_steps=args.n_steps, batch_size=args.batch_size, n_epochs=10,
+            gamma=0.99, gae_lambda=0.95, clip_range=0.2,
         )
 
-        callback = PPOTrackingCallback(
-            eval_env=eval_env,
-            run_dir=run_dir,
-            eval_freq=args.eval_every,
-            n_eval=args.n_eval,
-            course=args.course,
-            velocity=args.velocity,
-        )
+        # Save PPO training metrics automatically
+        sb3_logger = configure(str(run_dir), ["stdout", "csv"])
+        model.set_logger(sb3_logger)
 
-        try:
-            model.learn(
-                total_timesteps=args.timesteps,
-                callback=callback,
-                log_interval=10,
+        if args.course == "random":
+            callback = RandomTrackAndEvaluate(
+                eval_env, run_dir, args.eval_every
             )
-        finally:
-            model.save(str(run_dir / "last"))
+        else:
+            callback = TrackAndEvaluate(
+                eval_env, run_dir, args.eval_every
+            )
 
-        print(f"\nTraining completed. Results: {run_dir}")
+        callback.early_stop_patience = (
+            3 if args.course == "random"
+            else args.early_stop_patience
+        )
 
+        model.learn(total_timesteps=args.timesteps, callback=callback, log_interval=1)
+
+        print(
+            f"Stopped early: {callback.stopped_early} | "
+            f"Total timesteps: {model.num_timesteps}"
+        )
+        model.save(str(run_dir / "last.zip"))
+        print(f"\nTraining finished. Train successes: {callback.n_success}/{callback.n_episodes}; "
+              f"stop reasons: {dict(callback.reasons)}")
+        print(f"Results: {run_dir.resolve()}")
     finally:
-        env.close()
+        train_env.close()
         eval_env.close()
+
+
+class RandomTrackAndEvaluate(TrackAndEvaluate):
+    """Evaluate PPO on 20 reproducible random trajectories."""
+
+    def __init__(self, eval_env, run_dir, eval_every):
+        super().__init__(eval_env, run_dir, eval_every)
+
+        self.eval_seeds = list(range(1000, 1020))
+        self.success_threshold = 0.90
+        self.details_path = run_dir / "random_eval_details.csv"
+
+    def _on_training_start(self):
+        with self.rows_path.open("w", newline="", encoding="utf-8") as f:
+            csv.writer(f).writerow([
+                "timesteps", "success_rate", "mean_reward",
+                "successful_episodes", "eval_episodes"
+            ])
+
+        with self.details_path.open("w", newline="", encoding="utf-8") as f:
+            csv.writer(f).writerow([
+                "timesteps", "seed", "success",
+                "reward", "steps", "reason"
+            ])
+
+    def _on_step(self):
+        # Record training statistics.
+        for done, info in zip(
+            self.locals.get("dones", []),
+            self.locals.get("infos", [])
+        ):
+            if done:
+                self.n_episodes += 1
+                success = bool(info.get("success", False))
+                self.n_success += int(success)
+
+                reason = str(info.get("stop_reason") or "unknown")
+                self.reasons[reason] += 1
+
+        if self.num_timesteps % self.eval_every != 0:
+            return True
+
+        rewards = []
+        successes = []
+        details = []
+
+        for seed in self.eval_seeds:
+            obs, _ = self.eval_env.reset(seed=seed)
+            total_reward = 0.0
+            info = {}
+            ended = False
+
+            for step in range(1, 3001):
+                action, _ = self.model.predict(
+                    obs, deterministic=True
+                )
+
+                obs, reward, terminated, truncated, info = (
+                    self.eval_env.step(action)
+                )
+
+                total_reward += float(reward)
+
+                if terminated or truncated:
+                    ended = True
+                    break
+
+            if not ended:
+                raise RuntimeError(
+                    f"Random evaluation exceeded 3000 steps "
+                    f"for seed {seed}"
+                )
+
+            success = bool(info.get("success", False))
+            reason = str(info.get("stop_reason") or "unknown")
+
+            successes.append(int(success))
+            rewards.append(total_reward)
+            details.append([
+                self.num_timesteps, seed, int(success),
+                total_reward, step, reason
+            ])
+
+        with self.details_path.open(
+            "a", newline="", encoding="utf-8"
+        ) as f:
+            csv.writer(f).writerows(details)
+
+        success_rate = float(np.mean(successes))
+        mean_reward = float(np.mean(rewards))
+
+        with self.rows_path.open(
+            "a", newline="", encoding="utf-8"
+        ) as f:
+            csv.writer(f).writerow([
+                self.num_timesteps,
+                success_rate,
+                mean_reward,
+                sum(successes),
+                len(successes)
+            ])
+
+        print(
+            f"\n[RANDOM EVAL] steps={self.num_timesteps} "
+            f"success={sum(successes)}/{len(successes)} "
+            f"rate={success_rate:.0%} "
+            f"mean_reward={mean_reward:.2f}",
+            flush=True
+        )
+
+        score = (success_rate, mean_reward)
+
+        if score > self.best_score:
+            self.best_score = score
+            self.model.save(str(self.run_dir / "best.zip"))
+            print("[BEST] Random checkpoint saved", flush=True)
+
+        if success_rate >= self.success_threshold:
+            self.success_streak += 1
+        else:
+            self.success_streak = 0
+
+        print(
+            f"[EARLY STOP] Successful evaluations: "
+            f"{self.success_streak}/{self.early_stop_patience}",
+            flush=True
+        )
+
+        if self.success_streak >= self.early_stop_patience:
+            self.stopped_early = True
+            return False
+
+        return True
 
 
 if __name__ == "__main__":
